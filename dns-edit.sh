@@ -606,36 +606,48 @@ def atomic_write(path, lines, backup=True, template_path=None):
 
 
 def reload_service(corefile_changed=False):
-    """Reload zone data, or restart when the Corefile itself changed.
+    """Restart CoreDNS so file changes also trigger NOTIFY/AXFR reliably.
 
-    The systemd unit used by the test environment maps ExecReload to
-    SIGUSR1, which refreshes file zones but does not re-read Corefile server
-    blocks.  A Corefile change therefore requires a full service restart.
+    CoreDNS' systemd ``ExecReload=/bin/kill -USR1`` refreshes file zones, but
+    in the tested 1.14.6 setup it does not reliably emit transfer NOTIFYs to
+    secondary servers.  A full restart is therefore used for both ordinary
+    record edits and Corefile changes.  ``corefile_changed`` is retained for
+    API compatibility and to keep the success message informative.
     """
     systemctl = shutil.which("systemctl")
     if systemctl:
-        action = "restart" if corefile_changed else "reload"
-        proc = subprocess.run([systemctl, action, "coredns"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        proc = subprocess.run(
+            [systemctl, "restart", "coredns"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
         if proc.returncode == 0:
             if corefile_changed:
                 return "systemctl restart coredns 成功（Corefile 已重新加载）"
-            return "systemctl reload coredns 成功"
+            return "systemctl restart coredns 成功（已触发 zone reload/NOTIFY）"
         detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
-        if corefile_changed:
-            raise EditError("systemctl restart coredns 失败：{}".format(detail or "未知错误"))
+        raise EditError("systemctl restart coredns 失败：{}".format(detail or "未知错误"))
 
+    # Keep a best-effort fallback for minimal installations without systemd.
+    # It refreshes local file zones, but cannot guarantee AXFR NOTIFY delivery.
     if corefile_changed:
-        raise EditError("Corefile 已修改，但无法通过 systemctl restart 重新加载 CoreDNS")
+        raise EditError("Corefile 已修改，但找不到 systemctl，无法安全 restart CoreDNS")
     pidof = shutil.which("pidof")
     if not pidof:
-        raise EditError("找不到 systemctl 或 pidof，无法 reload CoreDNS")
-    proc = subprocess.run([pidof, "coredns"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        raise EditError("找不到 systemctl 或 pidof，无法 restart CoreDNS")
+    proc = subprocess.run(
+        [pidof, "coredns"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
     pids = proc.stdout.split()
     if not pids:
         raise EditError("未找到运行中的 coredns 进程")
     for pid in pids:
         os.kill(int(pid), signal.SIGUSR1)
-    return "已向 coredns 发送 SIGUSR1"
+    return "已向 coredns 发送 SIGUSR1（无 systemd，无法保证 AXFR NOTIFY）"
 
 
 def query_soa(server, zone):
@@ -1358,7 +1370,7 @@ def ensure_single_runtime_zone(zone_file, blocks, mapping=None):
     if len(blocks) > 1:
         found = ", ".join(block["zone"] for block in blocks)
         raise EditError(
-            "检测到一个 CoreDNS file 文件包含多个 SOA/$ORIGIN（{}）。CoreDNS 1.11.1 会把运行时 SOA 串到最后一个块；"
+            "检测到一个 CoreDNS file 文件包含多个 SOA/$ORIGIN（{}）。CoreDNS 1.14.6 会把运行时 SOA 串到最后一个块；"
             "请先执行 dns-edit splitzone {}".format(found, zone_file)
         )
     if mapping is not None and len(mapping.get("zones") or []) > 1:
@@ -1452,7 +1464,7 @@ def zone_module_main(argv):
             print(format_diff(new_path, [], new_lines).rstrip())
         print(format_diff(corefile, core_lines, new_core_lines).rstrip())
         if args.dry_run:
-            print("[DRY-RUN] 未创建文件、未修改 Corefile、未 reload CoreDNS")
+            print("[DRY-RUN] 未创建文件、未修改 Corefile、未 restart CoreDNS")
             return 0
 
         lock_paths = sorted(set([zone_file, corefile] + [item[1] for item in plans]))
@@ -1462,7 +1474,7 @@ def zone_module_main(argv):
             changes.append((corefile, core_lines, new_core_lines))
             write_transaction(changes, backup=not args.no_backup)
             if args.no_reload:
-                print("[OK] 独立 zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                print("[OK] 独立 zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
                 return 0
             try:
                 print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1472,7 +1484,7 @@ def zone_module_main(argv):
                     reload_service(corefile_changed=True)
                 except Exception:
                     pass
-                raise EditError("CoreDNS reload 失败，已恢复 Corefile并删除新文件：{}".format(exc))
+                raise EditError("CoreDNS restart 失败，已恢复 Corefile并删除新文件：{}".format(exc))
             all_ok = True
             for block_zone, new_path, _, _, new_serial, _, _ in plans:
                 verify_mapping = dict(entry)
@@ -1518,7 +1530,7 @@ def zone_module_main(argv):
         print(format_diff(new_zone_path, [], new_zone_lines).rstrip())
         print(format_diff(corefile, core_lines, new_core_lines).rstrip())
         if args.dry_run:
-            print("[DRY-RUN] 未创建 zone 文件、未修改 Corefile、未 reload CoreDNS")
+            print("[DRY-RUN] 未创建 zone 文件、未修改 Corefile、未 restart CoreDNS")
             return 0
         lock_paths = sorted(set([zone_file, new_zone_path, corefile]))
         locks = [lock_for(path) for path in lock_paths]
@@ -1529,7 +1541,7 @@ def zone_module_main(argv):
             ]
             write_transaction(changes, backup=not args.no_backup)
             if args.no_reload:
-                print("[OK] 新 zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                print("[OK] 新 zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
                 return 0
             try:
                 print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1539,7 +1551,7 @@ def zone_module_main(argv):
                     reload_service(corefile_changed=True)
                 except Exception:
                     pass
-                raise EditError("CoreDNS reload 失败，已恢复 Corefile并删除新文件：{}".format(exc))
+                raise EditError("CoreDNS restart 失败，已恢复 Corefile并删除新文件：{}".format(exc))
             verify_mapping = dict(entry)
             verify_mapping["file"] = new_zone_path
             verify_mapping["zones"] = [zone]
@@ -1572,7 +1584,7 @@ def zone_module_main(argv):
     print(format_diff(zone_file, zone_lines, new_zone_lines).rstrip())
     print(format_diff(corefile, core_lines, new_core_lines).rstrip())
     if args.dry_run:
-        print("[DRY-RUN] zone 文件和 Corefile 均未写入，未 reload CoreDNS")
+        print("[DRY-RUN] zone 文件和 Corefile 均未写入，未 restart CoreDNS")
         return 0
 
     lock_paths = sorted(set([zone_file, corefile]))
@@ -1584,7 +1596,7 @@ def zone_module_main(argv):
         ]
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            print("[OK] zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
             print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1594,7 +1606,7 @@ def zone_module_main(argv):
                 reload_service(corefile_changed=True)
             except Exception:
                 pass
-            raise EditError("CoreDNS reload 失败，已恢复 zone 文件和 Corefile：{}".format(exc))
+            raise EditError("CoreDNS restart 失败，已恢复 zone 文件和 Corefile：{}".format(exc))
         return 0
     finally:
         for handle in reversed(locks):
@@ -1686,7 +1698,7 @@ def enablesource_main(argv):
     for item in runtime_plan:
         print("[PLAN] {} -> {} serial={}".format(item["zone"], item["path"], item["serial"]))
     if args.dry_run:
-        print("[DRY-RUN] 未写入 source、运行文件或 Corefile，未 reload CoreDNS")
+        print("[DRY-RUN] 未写入 source、运行文件或 Corefile，未 restart CoreDNS")
         return 0
 
     lock_paths = sorted(set([source, corefile]))
@@ -1696,7 +1708,7 @@ def enablesource_main(argv):
     try:
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] 单源 source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            print("[OK] 单源 source、运行文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
             print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1755,14 +1767,14 @@ def source_modern_main(args, ctx, fqdn, rrtype, ip_value):
         if item["zone"] == block_zone:
             print(format_diff(item["path"], read_lines(item["path"]) if os.path.exists(item["path"]) else [], item["lines"]).rstrip())
     if args.dry_run:
-        print("[DRY-RUN] 未写入 source 或运行文件，未 reload CoreDNS")
+        print("[DRY-RUN] 未写入 source 或运行文件，未 restart CoreDNS")
         return 0
     lock = lock_for(source)
     changes = source_changes(source, ctx["source_lines"], source_lines, runtime_plan)
     try:
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] source 和运行文件已更新，未 reload CoreDNS（--no-reload）")
+            print("[OK] source 和运行文件已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
             print("[OK] {}".format(reload_service()))
@@ -1836,7 +1848,7 @@ def source_zone_module_main(args, corefile, source):
         print(format_diff(source, source_lines, new_source_lines).rstrip())
         print(format_diff(corefile, ctx["direct_lines"], new_core_lines).rstrip())
         if args.dry_run:
-            print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 reload CoreDNS")
+            print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 restart CoreDNS")
             return 0
         locks = [lock_for(path) for path in sorted(set([source, corefile]))]
         changes = source_changes(source, source_lines, new_source_lines, runtime_plan)
@@ -1844,7 +1856,7 @@ def source_zone_module_main(args, corefile, source):
         try:
             write_transaction(changes, backup=not args.no_backup)
             if args.no_reload:
-                print("[OK] source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                print("[OK] source、运行文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
                 return 0
             try:
                 print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1886,7 +1898,7 @@ def source_zone_module_main(args, corefile, source):
     print(format_diff(source, source_lines, new_source_lines).rstrip())
     print(format_diff(corefile, ctx["direct_lines"], new_core_lines).rstrip())
     if args.dry_run:
-        print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 reload CoreDNS")
+        print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 restart CoreDNS")
         return 0
     locks = [lock_for(path) for path in sorted(set([source, corefile]))]
     changes = source_changes(source, source_lines, new_source_lines, runtime_plan)
@@ -1895,7 +1907,7 @@ def source_zone_module_main(args, corefile, source):
     try:
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            print("[OK] source、运行文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
             print("[OK] {}".format(reload_service(corefile_changed=True)))
@@ -1905,7 +1917,7 @@ def source_zone_module_main(args, corefile, source):
                 reload_service(corefile_changed=True)
             except Exception:
                 pass
-            raise EditError("删除单源 zone 后 reload 失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
+            raise EditError("删除单源 zone 后 restart 失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
         return 0
     finally:
         for handle in reversed(locks):
@@ -1988,11 +2000,11 @@ def modern_main(argv):
             block_zone, mapping["file"], args.action, fqdn, rrtype or "A/AAAA", ip_value or "*", old, new))
         print("[CHECK] {}".format(detail))
         if args.dry_run:
-            print("[DRY-RUN] 未写入文件，未 reload CoreDNS")
+            print("[DRY-RUN] 未写入文件，未 restart CoreDNS")
             return 0
         atomic_write(mapping["file"], lines, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] 文件已更新，未 reload CoreDNS（--no-reload）")
+            print("[OK] 文件已更新，未 restart CoreDNS（--no-reload）")
             return 0
         print("[OK] {}".format(reload_service()))
         verified, verify_message = verify_local(mapping, block_zone, new)

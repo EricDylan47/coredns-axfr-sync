@@ -17,7 +17,7 @@ Master 10.200.101.200  -- NOTIFY/UDP 53 -->  Slave 10.200.101.201
         +----------- AXFR/TCP 53 -------------+
 ```
 
-Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block。CoreDNS 1.11.1 对一个运行态 `file` 中包含多个独立 `$ORIGIN`/SOA 块存在 SOA 串区风险，因此 CoreDNS **仍然加载每个 zone 的独立运行文件**。
+Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block。CoreDNS 1.14.6 对一个运行态 `file` 中包含多个独立 `$ORIGIN`/SOA 块存在 SOA 串区风险，因此 CoreDNS **仍然加载每个 zone 的独立运行文件**。
 
 运维侧不需要维护这些运行文件：`dns-edit` 提供一个源文件模式，将多个 `$ORIGIN` 块统一保存在 `/etc/coredns/records.db`，并自动编译到隐藏目录：
 
@@ -33,7 +33,7 @@ Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block�
 
 ## `dns-edit` 快速使用
 
-`dns-edit` 是 Python 3 脚本，安装在 Master，默认读取 `/etc/coredns/Corefile`。无论源文件中有多少 `$ORIGIN` 块，日常操作只需要完整 FQDN 和 IP；脚本会根据 Corefile 的 zone 映射做最长后缀匹配，并只修改目标源块、递增目标 serial、重新生成运行文件后 reload；如果操作同时修改 Corefile（如 `enablesource`、`addzone`、`delzone`），脚本会自动 restart CoreDNS 以真正重新读取配置。
+`dns-edit` 是 Python 3 脚本，安装在 Master，默认读取 `/etc/coredns/Corefile`。无论源文件中有多少 `$ORIGIN` 块，日常操作只需要完整 FQDN 和 IP；脚本会根据 Corefile 的 zone 映射做最长后缀匹配，并只修改目标源块、递增目标 serial、重新生成运行文件后 restart CoreDNS；如果操作同时修改 Corefile（如 `enablesource`、`addzone`、`delzone`），脚本会自动 restart CoreDNS 以真正重新读取配置。
 
 ```bash
 # 安装
@@ -79,6 +79,6 @@ dns-edit enablesource /etc/coredns/records.db --dry-run
 dns-edit enablesource /etc/coredns/records.db
 ```
 
-`addzone`/`delzone` 会同步修改 Master Corefile，并自动 restart Master CoreDNS 使配置生效；Slave 不会因为 AXFR 自动创建新的 `secondary` 配置，新增或删除 zone 后仍需在 Slave 上维护对应的独立 server block 并 reload。普通记录变更使用 zone reload，并会轮询实时 SOA，等待 CoreDNS 的 file/reload 周期完成。记录删除和模块删除默认要求二次确认，生产自动化必须显式使用 `--yes` 并经过审批。
+`addzone`/`delzone` 会同步修改 Master Corefile，并自动 restart Master CoreDNS 使配置生效；Slave 不会因为 AXFR 自动创建新的 `secondary` 配置，新增或删除 zone 后仍需在 Slave 上维护对应的独立 server block 并 restart。普通记录变更也使用 CoreDNS restart，以可靠触发 transfer NOTIFY/AXFR，并会轮询实时 SOA 确认新 serial。记录删除和模块删除默认要求二次确认，生产自动化必须显式使用 `--yes` 并经过审批。
 
 复杂 CNAME、MX、TXT 等记录仍可使用旧接口，但旧接口只适合明确指定单一运行文件的兼容场景；日常 A/AAAA 变更优先使用新接口。

@@ -510,6 +510,27 @@ class DnsEditTest(unittest.TestCase):
         self.assertEqual(old_source, source.read_text())
         self.assertEqual(old_runtime, runtime.read_text())
 
+    def test_record_add_and_delete_restart_coredns_for_axfr(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
+        core = self.write("Corefile", "example.test:53 {{\n bind test-only\n file {}\n}}\n".format(zfile))
+        bindir = self.root / "restart-bin"
+        bindir.mkdir()
+        action_log = self.root / "systemctl-action.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" >> {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+
+        self.run_cmd("add", "api.example.test", "192.0.2.241", "--corefile", core, env=env)
+        self.run_cmd(
+            "del", "api.example.test", "192.0.2.241", "--corefile", core,
+            "--yes", env=env,
+        )
+        self.assertEqual(["restart coredns", "restart coredns"], action_log.read_text().splitlines())
+
     def test_legacy_interface_is_retained(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
         bindir = self.root / "bin"
