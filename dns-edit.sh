@@ -6,6 +6,7 @@ New interface:
   dns-edit add "<fqdn> <ip>"
   dns-edit del <fqdn> [ip]
   dns-edit list
+  dns-edit enablesource <source-file>
 
 Legacy interface is retained:
   dns-edit <zone-file> add "<relative-record>"
@@ -15,6 +16,8 @@ Legacy interface is retained:
 from __future__ import print_function
 
 import argparse
+import datetime
+import difflib
 import fcntl
 import glob
 import ipaddress
@@ -27,6 +30,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 
 class EditError(Exception):
@@ -520,9 +524,10 @@ def find_matching_lines(lines, block, fqdn, rrtype, ip_value):
     return found
 
 
-def bump_serial(lines, block):
+def set_serial(lines, block, new):
     old = block["serial"]
-    new = old + 1
+    if new <= old:
+        raise EditError("新 serial 必须大于旧值 {}".format(old))
     if new > 9999999999:
         raise EditError("serial 已超过十位数字范围，拒绝修改")
     old_token = str(old)
@@ -532,7 +537,13 @@ def bump_serial(lines, block):
     if count != 1:
         raise EditError("无法在 SOA 中定位 serial {}".format(old_token))
     lines[block["serial_line"]] = updated
+    block["serial"] = new
+    block["serial_token"] = new_token
     return old, new
+
+
+def bump_serial(lines, block):
+    return set_serial(lines, block, block["serial"] + 1)
 
 
 def validate_block(lines, block, zone):
@@ -561,10 +572,16 @@ def validate_block(lines, block, zone):
             pass
 
 
-def atomic_write(path, lines, backup=True):
+def atomic_write(path, lines, backup=True, template_path=None):
     directory = os.path.dirname(path) or "."
-    current_stat = os.stat(path)
-    if backup:
+    exists = os.path.exists(path)
+    if exists:
+        current_stat = os.stat(path)
+    elif template_path and os.path.exists(template_path):
+        current_stat = os.stat(template_path)
+    else:
+        current_stat = None
+    if backup and exists:
         shutil.copy2(path, path + ".bak")
     fd, temp_path = tempfile.mkstemp(prefix=".dns-edit-", dir=directory, text=True)
     try:
@@ -572,8 +589,9 @@ def atomic_write(path, lines, backup=True):
             handle.writelines(lines)
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(temp_path, stat.S_IMODE(current_stat.st_mode))
-        if hasattr(os, "chown"):
+        mode = stat.S_IMODE(current_stat.st_mode) if current_stat else 0o644
+        os.chmod(temp_path, mode)
+        if current_stat is not None and hasattr(os, "chown"):
             try:
                 os.chown(temp_path, current_stat.st_uid, current_stat.st_gid)
             except PermissionError:
@@ -587,12 +605,27 @@ def atomic_write(path, lines, backup=True):
         raise
 
 
-def reload_service():
+def reload_service(corefile_changed=False):
+    """Reload zone data, or restart when the Corefile itself changed.
+
+    The systemd unit used by the test environment maps ExecReload to
+    SIGUSR1, which refreshes file zones but does not re-read Corefile server
+    blocks.  A Corefile change therefore requires a full service restart.
+    """
     systemctl = shutil.which("systemctl")
     if systemctl:
-        proc = subprocess.run([systemctl, "reload", "coredns"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        action = "restart" if corefile_changed else "reload"
+        proc = subprocess.run([systemctl, action, "coredns"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         if proc.returncode == 0:
+            if corefile_changed:
+                return "systemctl restart coredns 成功（Corefile 已重新加载）"
             return "systemctl reload coredns 成功"
+        detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
+        if corefile_changed:
+            raise EditError("systemctl restart coredns 失败：{}".format(detail or "未知错误"))
+
+    if corefile_changed:
+        raise EditError("Corefile 已修改，但无法通过 systemctl restart 重新加载 CoreDNS")
     pidof = shutil.which("pidof")
     if not pidof:
         raise EditError("找不到 systemctl 或 pidof，无法 reload CoreDNS")
@@ -605,37 +638,55 @@ def reload_service():
     return "已向 coredns 发送 SIGUSR1"
 
 
-def query_soa_serial(server, zone):
+def query_soa(server, zone):
+    """Return the authoritative SOA owner and serial for an exact zone query."""
     dig = shutil.which("dig")
     if not dig:
-        return None
+        return None, None
     proc = subprocess.run(
-        [dig, "@{}".format(server), zone, "SOA", "+short", "+time=2", "+tries=1"],
+        [dig, "@{}".format(server), canonical_zone(zone), "SOA", "+noall", "+answer", "+time=2", "+tries=1"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
     )
     if proc.returncode != 0:
-        return None
+        return None, None
+    expected_zone = canonical_zone(zone)
     for line in proc.stdout.splitlines():
         fields = line.split()
-        if len(fields) >= 3 and fields[2].isdigit():
-            return int(fields[2])
-    return None
+        if len(fields) >= 7 and fields[3].upper() == "SOA" and fields[6].isdigit():
+            return canonical_zone(fields[0]), int(fields[6])
+    return None, None
 
 
-def verify_local(mapping, zone, expected_serial):
+def verify_local(mapping, zone, expected_serial, timeout=60, interval=2):
+    """Poll the live DNS answer until the expected SOA is visible.
+
+    CoreDNS's file/reload plugin may notice an mtime change on its periodic
+    scan rather than immediately when systemd sends SIGUSR1.  A single
+    immediate query can therefore produce a false warning after a successful
+    write.
+    """
     server = mapping.get("bind")
     if not server or server in ("lo", "localhost"):
         server = "127.0.0.1"
     if not re.match(r"^[0-9a-fA-F:.]+$", server):
         return False, "未能从 Corefile 识别本地 bind 地址，跳过 SOA 校验"
-    serial = query_soa_serial(server, zone)
-    if serial is None:
-        return False, "无法查询本地 SOA，跳过 SOA 校验"
-    if serial != expected_serial:
-        return False, "本地 SOA serial={}，预期={}（可能仍受 cache 影响）".format(serial, expected_serial)
-    return True, "本地 SOA serial 已确认为 {}".format(serial)
+    expected_zone = canonical_zone(zone)
+    deadline = time.time() + max(0, timeout)
+    last_message = "无法查询本地 SOA，拒绝把 reload 视为成功"
+    while True:
+        owner, serial = query_soa(server, zone)
+        if owner is not None and serial is not None:
+            if owner == expected_zone and serial == expected_serial:
+                return True, "本地 {} SOA owner/serial 已确认为 {}/{}".format(expected_zone, owner, serial)
+            if owner != expected_zone:
+                last_message = "CoreDNS 返回了 {} 的 SOA（查询目标 {}），说明 zone 文件/运行配置串区".format(owner, expected_zone)
+            else:
+                last_message = "本地 {} SOA serial={}，预期={}；请检查 CoreDNS 是否加载了独立 zone 文件".format(expected_zone, serial, expected_serial)
+        if time.time() >= deadline:
+            return False, last_message
+        time.sleep(min(interval, max(0, deadline - time.time())))
 
 
 def print_mappings(corefile, mappings):
@@ -714,6 +765,1161 @@ def legacy_main(argv):
     return 0
 
 
+
+SOURCE_MARKER_PREFIX = "# dns-edit-source:"
+
+
+def find_source_marker(corefile, lines=None):
+    """Return the absolute source path declared in a Corefile marker, if any."""
+    lines = read_lines(corefile) if lines is None else lines
+    found = []
+    base = os.path.dirname(os.path.abspath(corefile))
+    for raw in lines:
+        text = raw.strip()
+        if not text.startswith(SOURCE_MARKER_PREFIX):
+            continue
+        value = text[len(SOURCE_MARKER_PREFIX):].strip()
+        if not value:
+            raise EditError("Corefile 的 dns-edit-source 标记为空")
+        try:
+            parts = shlex.split(value, comments=False, posix=True)
+        except ValueError as exc:
+            raise EditError("Corefile 的 dns-edit-source 标记无法解析：{}".format(exc))
+        if len(parts) != 1:
+            raise EditError("Corefile 的 dns-edit-source 标记只能包含一个文件路径")
+        path = parts[0]
+        if not os.path.isabs(path):
+            path = os.path.join(base, path)
+        found.append(os.path.abspath(os.path.normpath(path)))
+    if len(found) > 1:
+        raise EditError("Corefile 中存在多个 dns-edit-source 标记")
+    return found[0] if found else None
+
+
+def set_source_marker(corefile, lines, source):
+    """Add or replace the source marker without disturbing Corefile directives."""
+    source = os.path.abspath(os.path.normpath(source))
+    marker = "{} {}\n".format(SOURCE_MARKER_PREFIX, source)
+    result = []
+    inserted = False
+    for raw in lines:
+        if raw.strip().startswith(SOURCE_MARKER_PREFIX):
+            if not inserted:
+                result.append(marker)
+                inserted = True
+            continue
+        result.append(raw)
+    if not inserted:
+        result.insert(0, marker)
+    return result
+
+
+def runtime_dir_for(source):
+    return os.path.join(os.path.dirname(os.path.abspath(source)), ".dns-edit-runtime")
+
+
+def runtime_zone_path(source, zone):
+    base = os.path.splitext(os.path.basename(os.path.abspath(source)))[0]
+    suffix = canonical_zone(zone).rstrip(".") or "root"
+    return os.path.join(runtime_dir_for(source), "{}.{}.db".format(base, suffix))
+
+
+def source_block_map(lines):
+    blocks = find_zone_blocks(lines)
+    result = {}
+    for block in blocks:
+        zone = canonical_zone(block["zone"])
+        if zone in result:
+            raise EditError("源文件中存在重复的 $ORIGIN/SOA zone：{}".format(zone))
+        result[zone] = block
+    return result
+
+
+def source_runtime_plan(source, source_lines, mappings):
+    """Compile one source block per Corefile zone into its runtime file."""
+    blocks = source_block_map(source_lines)
+    if not blocks:
+        raise EditError("源文件中没有找到可识别的 SOA/$ORIGIN 块：{}".format(source))
+    normalized = []
+    seen = set()
+    for mapping in mappings:
+        zones = [canonical_zone(item) for item in mapping.get("zones") or []]
+        if len(zones) != 1:
+            raise EditError("单源模式要求每条 file 指令只加载一个 zone：{}".format(mapping["file"]))
+        zone = zones[0]
+        if zone in seen:
+            raise EditError("Corefile 中重复加载 zone：{}".format(zone))
+        if zone not in blocks:
+            raise EditError("源文件缺少 Corefile 已加载的 zone：{}".format(zone))
+        seen.add(zone)
+        block = blocks[zone]
+        extracted = extract_zone_block(source_lines, block)
+        parsed = find_zone_blocks(extracted)
+        if len(parsed) != 1 or canonical_zone(parsed[0]["zone"]) != zone:
+            raise EditError("无法从源文件安全编译 zone：{}".format(zone))
+        header = [
+            "; AUTO-GENERATED BY dns-edit\n",
+            "; SOURCE: {}\n".format(os.path.abspath(source)),
+            "; DO NOT EDIT THIS FILE MANUALLY\n",
+        ]
+        new_lines = header + extracted
+        parsed_runtime = find_zone_blocks(new_lines)
+        if len(parsed_runtime) != 1:
+            raise EditError("生成运行文件包含多个 SOA：{}".format(zone))
+        ok, detail = validate_block(new_lines, parsed_runtime[0], zone)
+        if not ok:
+            raise EditError("zone {} 校验失败：{}".format(zone, detail))
+        normalized.append({
+            "zone": zone,
+            "path": runtime_zone_path(source, zone),
+            "lines": new_lines,
+            "serial": block["serial"],
+            "detail": detail,
+        })
+    extra = sorted(set(blocks) - seen)
+    if extra:
+        raise EditError("源文件包含 Corefile 未加载的 zone：{}".format(", ".join(extra)))
+    return normalized
+
+
+def runtime_corefile_lines(corefile, lines, entries, source):
+    """Point direct file directives at generated runtime files."""
+    result = list(lines)
+    source = os.path.abspath(os.path.normpath(source))
+    for entry in entries:
+        zones = [canonical_zone(item) for item in entry.get("zones") or []]
+        if len(zones) != 1:
+            raise EditError("单源模式要求每条 file 指令只加载一个 zone：{}".format(entry["raw_file"]))
+        path = runtime_zone_path(source, zones[0])
+        replace_core_line(result, entry["file_index"], ["file", path, zones[0]], entry["file_has_block"])
+    return result
+
+
+def direct_source_entries(corefile):
+    lines, entries = parse_corefile_for_edit(corefile)
+    if not entries:
+        raise EditError("Corefile 中没有可直接修改的 file 指令；单源模式不支持仅通过 import/snippet 写回")
+    return lines, entries
+
+
+def source_mode_context(corefile, mappings=None):
+    marker = find_source_marker(corefile)
+    if not marker:
+        return None
+    mappings = discover_corefile(corefile) if mappings is None else mappings
+    direct_lines, direct_entries = direct_source_entries(corefile)
+    direct_keys = {(item["file"], tuple(item["zones"])) for item in direct_entries}
+    discovered_keys = {(item["file"], tuple(item["zones"])) for item in mappings}
+    if direct_keys != discovered_keys:
+        raise EditError("Corefile 的 file 映射无法与实际配置一一对应，单源模式拒绝继续")
+    if not os.path.isfile(marker):
+        raise EditError("Corefile 标记的源文件不存在：{}".format(marker))
+    source_lines = read_lines(marker)
+    plan = source_runtime_plan(marker, source_lines, mappings)
+    expected = {item["zone"]: item["path"] for item in plan}
+    for mapping in mappings:
+        zone = canonical_zone(mapping["zones"][0]) if len(mapping["zones"]) == 1 else None
+        if zone is None or mapping["file"] != expected[zone]:
+            raise EditError("Corefile 的运行文件与源文件编译结果不一致，请先执行 enablesource 重新生成")
+    return {
+        "source": marker,
+        "source_lines": source_lines,
+        "mappings": mappings,
+        "direct_lines": direct_lines,
+        "direct_entries": direct_entries,
+        "plan": plan,
+    }
+
+
+def changes_for_runtime_plan(plan, source, old_runtime=None):
+    changes = []
+    old_runtime = old_runtime or {}
+    for item in plan:
+        path = item["path"]
+        previous = old_runtime.get(path)
+        if previous is None and os.path.exists(path):
+            previous = read_lines(path)
+        changes.append((path, previous, item["lines"], source))
+    return changes
+
+
+def parse_corefile_for_edit(corefile):
+    """Return directly editable file-plugin mappings from one physical Corefile.
+
+    Discovery supports imports/snippets, but editing them blindly can change many
+    server blocks. Zone-module commands therefore modify only a file directive
+    and its server header that are both physically present in the selected
+    Corefile. If discovery found the zone file only through an import/snippet,
+    the caller receives a clear refusal instead of a risky guess.
+    """
+    lines = read_lines(corefile)
+    entries = []
+    current = None
+    depth = 0
+    plugin_stack = []
+
+    for index, raw in enumerate(lines):
+        text = clean_line(raw)
+        if not text:
+            continue
+        opens = text.count("{")
+        closes = text.count("}")
+        before = text.split("{", 1)[0].strip() if "{" in text else text
+
+        if depth == 0 and opens:
+            zones = parse_server_header(before)
+            current = {
+                "header_index": index,
+                "end_index": None,
+                "server_zones": zones,
+                "bind": None,
+                "transfers": [],
+                "root": None,
+                "files": [],
+            } if zones else None
+            depth += opens - closes
+            plugin_stack = ["server"] if depth > 0 else []
+            if depth == 0 and current is not None:
+                current["end_index"] = index + 1
+                entries.extend(current["files"])
+                current = None
+            continue
+
+        if depth > 0 and current is not None:
+            parts = tokens_for_line(raw)
+            at_server_level = depth == 1
+            if at_server_level and parts:
+                directive = parts[0]
+                if directive == "root" and len(parts) >= 2:
+                    current["root"] = parts[1]
+                elif directive == "bind" and len(parts) >= 2:
+                    current["bind"] = parts[1]
+                elif directive == "file" and len(parts) >= 2:
+                    explicit = []
+                    for item in parts[2:]:
+                        if item == "{":
+                            break
+                        explicit.append(canonical_zone(item))
+                    raw_path = parts[1]
+                    resolved = raw_path
+                    if not os.path.isabs(resolved):
+                        base = current["root"] or os.path.dirname(os.path.abspath(corefile))
+                        resolved = os.path.join(base, resolved)
+                    entry = {
+                        "source": os.path.abspath(corefile),
+                        "header_index": current["header_index"],
+                        "server_end_index": None,
+                        "file_index": index,
+                        "raw_file": raw_path,
+                        "file": os.path.abspath(os.path.normpath(resolved)),
+                        "server_zones": list(current["server_zones"]),
+                        "explicit_zones": explicit,
+                        "zones": explicit or list(current["server_zones"]),
+                        "bind": current["bind"],
+                        "transfers": list(current["transfers"]),
+                        "file_has_block": opens > 0,
+                    }
+                    current["files"].append(entry)
+                elif directive == "transfer" and opens:
+                    plugin_stack.append("transfer")
+            elif depth >= 2 and plugin_stack and plugin_stack[-1] == "transfer" and parts:
+                if parts[0] == "to":
+                    current["transfers"].extend(parts[1:])
+
+            if closes:
+                for _ in range(closes):
+                    if plugin_stack:
+                        plugin_stack.pop()
+            depth += opens - closes
+            if depth <= 0:
+                for entry in current["files"]:
+                    entry["server_end_index"] = index + 1
+                    entry["bind"] = current["bind"]
+                    entry["transfers"] = list(current["transfers"])
+                entries.extend(current["files"])
+                current = None
+                depth = 0
+                plugin_stack = []
+
+    return lines, entries
+
+
+def choose_editable_zone_file(corefile, zone_file):
+    zone_file = os.path.abspath(os.path.normpath(zone_file))
+    lines, direct = parse_corefile_for_edit(corefile)
+    matches = [entry for entry in direct if entry["file"] == zone_file]
+    if len(matches) == 1:
+        return lines, matches[0]
+    if len(matches) > 1:
+        raise EditError("Corefile 中同一 zone 文件出现多次，无法安全自动修改：{}".format(zone_file))
+
+    discovered = [item for item in discover_corefile(corefile) if item["file"] == zone_file]
+    if discovered:
+        raise EditError(
+            "目标 zone 文件通过 Corefile import/snippet 加载，当前无法安全定位应修改的物理配置；"
+            "请将对应 server block/file 指令放在 {} 中或人工修改 Corefile".format(corefile)
+        )
+    raise EditError("Corefile 未加载指定的 zone 文件：{}".format(zone_file))
+
+
+def core_zone_token(zone, original_tokens):
+    zone = canonical_zone(zone).rstrip(".")
+    port = None
+    for token in original_tokens:
+        value = token
+        if value.startswith("dns://"):
+            value = value[6:]
+        match = re.search(r":(\d+)$", value)
+        if match:
+            port = match.group(1)
+            break
+    return "{}:{}".format(zone, port) if port else zone
+
+
+def replace_core_line(lines, index, tokens, has_open_brace=False):
+    indent = re.match(r"^\s*", lines[index]).group(0)
+    suffix = " {" if has_open_brace else ""
+    lines[index] = indent + " ".join(tokens) + suffix + "\n"
+
+
+def update_corefile_zone(lines, entry, zone, action):
+    """Remove one dedicated zone mapping from a Corefile server block."""
+    zone = canonical_zone(zone)
+    if action != "delzone":
+        raise EditError("addzone 必须创建独立 zone 文件，不能追加到共享 file 指令")
+    result = list(lines)
+    server_zones = list(entry["server_zones"])
+    file_zones = list(entry["zones"])
+    is_root = "." in server_zones
+
+    if zone not in file_zones:
+        raise EditError("Corefile 的目标 file 指令中没有 zone {}".format(zone))
+    new_file_zones = [item for item in file_zones if item != zone]
+    new_server_zones = list(server_zones) if is_root else [item for item in server_zones if item != zone]
+
+    if not new_file_zones:
+        if entry["file_has_block"]:
+            raise EditError("file 插件使用了子配置块，删除最后一个 zone 时拒绝自动删除，请人工修改 Corefile")
+        only_file = True
+        _, direct_entries = parse_corefile_for_edit(entry["source"])
+        for other in direct_entries:
+            if other["header_index"] == entry["header_index"] and other["file_index"] != entry["file_index"]:
+                only_file = False
+                break
+        if not is_root and not new_server_zones and only_file:
+            del result[entry["header_index"]:entry["server_end_index"]]
+            return result
+        del result[entry["file_index"]]
+    else:
+        file_tokens = ["file", entry["raw_file"]] + new_file_zones
+        replace_core_line(result, entry["file_index"], file_tokens, entry["file_has_block"])
+
+    if not is_root and new_server_zones:
+        header_text = clean_line(lines[entry["header_index"]]).split("{", 1)[0].strip()
+        original = shlex.split(header_text, comments=False, posix=True)
+        kept = []
+        for token in original:
+            if canonical_zone(token) != zone:
+                kept.append(token)
+        replace_core_line(result, entry["header_index"], kept, True)
+    return result
+
+
+def dedicated_zone_path(source, zone):
+    """Derive a sibling one-zone file path from the operator supplied file."""
+    source = os.path.abspath(source)
+    root, ext = os.path.splitext(source)
+    if not ext:
+        root, ext = source, ".db"
+    safe_zone = canonical_zone(zone).rstrip(".")
+    return "{}.{}{}".format(root, safe_zone, ext)
+
+
+def raw_sibling_path(entry, path):
+    if os.path.isabs(entry["raw_file"]):
+        return os.path.abspath(path)
+    parent = os.path.dirname(entry["raw_file"])
+    return os.path.join(parent, os.path.basename(path)) if parent else os.path.basename(path)
+
+
+def add_dedicated_corefile_zone(lines, entry, zone, zone_path, existing_zone):
+    """Add one zone to the server header and one independent file directive."""
+    if entry["file_has_block"]:
+        raise EditError("file 插件使用子配置块，无法安全自动插入独立 zone 文件")
+    zone = canonical_zone(zone)
+    result = list(lines)
+    is_root = "." in entry["server_zones"]
+    if not is_root and zone not in entry["server_zones"]:
+        header_text = clean_line(lines[entry["header_index"]]).split("{", 1)[0].strip()
+        original = shlex.split(header_text, comments=False, posix=True)
+        original.append(core_zone_token(zone, original))
+        replace_core_line(result, entry["header_index"], original, True)
+    indent = re.match(r"^\s*", lines[entry["file_index"]]).group(0)
+    if not entry.get("explicit_zones"):
+        replace_core_line(result, entry["file_index"], ["file", entry["raw_file"], canonical_zone(existing_zone)], False)
+    directive = "{}file {} {}\n".format(indent, raw_sibling_path(entry, zone_path), zone)
+    result.insert(entry["file_index"] + 1, directive)
+    return result
+
+
+def replace_shared_file_mapping(lines, entry, zone_paths):
+    """Replace one shared multi-zone file directive with one file per zone."""
+    if entry["file_has_block"]:
+        raise EditError("共享 file 插件使用子配置块，无法自动拆分")
+    result = list(lines)
+    indent = re.match(r"^\s*", lines[entry["file_index"]]).group(0)
+    directives = [
+        "{}file {} {}\n".format(indent, raw_sibling_path(entry, path), canonical_zone(zone))
+        for zone, path in zone_paths
+    ]
+    result[entry["file_index"]:entry["file_index"] + 1] = directives
+    return result
+
+def block_delete_span(lines, block):
+    start = block["start"]
+    while start > 0:
+        text = clean_line(lines[start - 1])
+        if not text or text.upper().startswith("$ORIGIN") or text.upper().startswith("$TTL"):
+            start -= 1
+            continue
+        break
+    end = block["end"]
+    while end < len(lines) and not clean_line(lines[end]):
+        end += 1
+    return start, end
+
+
+def serial_for_new_zone():
+    return int(datetime.datetime.now().strftime("%Y%m%d") + "01")
+
+
+def usable_ip(value):
+    if not value or value in ("*", "lo", "localhost"):
+        return None
+    value = value.strip("[]")
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
+def build_zone_block(zone, primary_ip, secondary_ips=None, ttl=3600):
+    zone = canonical_zone(zone)
+    primary_ip = usable_ip(primary_ip)
+    if not primary_ip:
+        raise EditError("无法从 Corefile bind 推导主节点 IP；请使用 --primary-ip 明确指定")
+    secondaries = []
+    for item in secondary_ips or []:
+        parsed = usable_ip(item)
+        if parsed and parsed != primary_ip and parsed not in secondaries:
+            secondaries.append(parsed)
+    primary_type = "A" if ipaddress.ip_address(primary_ip).version == 4 else "AAAA"
+    serial = serial_for_new_zone()
+    lines = [
+        "$ORIGIN {}\n".format(zone),
+        "$TTL {}\n".format(ttl),
+        "@   IN  SOA  ns1.{} admin.{} (\n".format(zone, zone),
+        "        {} ; serial (YYYYMMDDnn)\n".format(serial),
+        "        3600       ; refresh\n",
+        "        1800       ; retry\n",
+        "        604800     ; expire\n",
+        "        {}       ; minimum\n".format(ttl),
+        "        )\n",
+        "    IN  NS   ns1.{}\n".format(zone),
+    ]
+    for index in range(len(secondaries)):
+        lines.append("    IN  NS   ns{}.{}\n".format(index + 2, zone))
+    lines.append("\nns1 IN  {}    {}\n".format(primary_type, primary_ip))
+    for index, ip in enumerate(secondaries, 2):
+        rrtype = "A" if ipaddress.ip_address(ip).version == 4 else "AAAA"
+        lines.append("ns{} IN  {}    {}\n".format(index, rrtype, ip))
+    return lines, serial
+
+
+def format_diff(path, old_lines, new_lines):
+    return "".join(difflib.unified_diff(
+        old_lines, new_lines,
+        fromfile=path,
+        tofile=path + " (new)",
+    ))
+
+
+def validate_corefile_plan(corefile, new_lines, zone_file, zone, action):
+    directory = os.path.dirname(os.path.abspath(corefile)) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".dns-edit-Corefile-", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(new_lines)
+        try:
+            mappings = discover_corefile(temp_path)
+        except EditError as exc:
+            if action == "delzone" and "没有发现 file 插件配置" in str(exc):
+                mappings = []
+            else:
+                raise
+        matches = [
+            item for item in mappings
+            if item["file"] == os.path.abspath(zone_file) and zone in item["zones"]
+        ]
+        if action == "addzone" and not matches:
+            raise EditError("Corefile 修改后未能发现新 zone {} 到 {} 的映射".format(zone, zone_file))
+        if action == "delzone" and matches:
+            raise EditError("Corefile 修改后仍存在 zone {} 到 {} 的映射".format(zone, zone_file))
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+def require_zone_delete_confirmation(zone, preview, assume_yes=False):
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        raise EditError("删除 $ORIGIN 块需要交互确认；自动化执行请显式加 --yes")
+    print("[HIGH RISK] 即将删除完整 $ORIGIN 块并同步修改 Corefile：")
+    print(preview.rstrip())
+    entered = input("请输入完整 zone {} 确认删除（其他输入取消）： ".format(zone)).strip()
+    if canonical_zone(entered) != zone:
+        raise EditError("确认内容不匹配，已取消删除")
+
+
+def write_transaction(changes, backup=True):
+    """Apply replace/create/delete changes and restore all files on failure.
+
+    Each change is (path, old_lines_or_None, new_lines[, template_path]).
+    ``old_lines=None`` means the path is expected to be absent and is removed
+    during rollback; ``new_lines=None`` means delete an existing path.
+    """
+    written = []
+    try:
+        for change in changes:
+            path, old_lines, new_lines = change[:3]
+            template_path = change[3] if len(change) > 3 else None
+            if new_lines is None:
+                if old_lines is None or not os.path.exists(path):
+                    raise EditError("删除目标文件不存在：{}".format(path))
+                if backup:
+                    shutil.copy2(path, path + ".bak")
+                os.unlink(path)
+            else:
+                if old_lines is None and os.path.exists(path):
+                    raise EditError("目标文件已存在，拒绝覆盖：{}".format(path))
+                parent = os.path.dirname(path) or "."
+                if not os.path.isdir(parent):
+                    os.makedirs(parent)
+                atomic_write(path, new_lines, backup=backup, template_path=template_path)
+            written.append((path, old_lines, new_lines))
+    except Exception as exc:
+        for path, old_lines, new_lines in reversed(written):
+            try:
+                if old_lines is None:
+                    if os.path.exists(path):
+                        os.unlink(path)
+                else:
+                    parent = os.path.dirname(path) or "."
+                    if not os.path.isdir(parent):
+                        os.makedirs(parent)
+                    atomic_write(path, old_lines, backup=False)
+            except Exception:
+                pass
+        raise EditError("写入失败，已尝试回滚：{}".format(exc))
+
+
+def rollback_transaction(changes):
+    for change in reversed(changes):
+        path, old_lines = change[:2]
+        try:
+            if old_lines is None:
+                if os.path.exists(path):
+                    os.unlink(path)
+            else:
+                parent = os.path.dirname(path) or "."
+                if not os.path.isdir(parent):
+                    os.makedirs(parent)
+                atomic_write(path, old_lines, backup=False)
+        except Exception:
+            pass
+
+
+def extract_zone_block(lines, block):
+    start, end = block_delete_span(lines, block)
+    extracted = list(lines[start:end])
+    while extracted and not clean_line(extracted[0]):
+        extracted.pop(0)
+    while extracted and not clean_line(extracted[-1]):
+        extracted.pop()
+    if extracted and not extracted[-1].endswith("\n"):
+        extracted[-1] += "\n"
+    return extracted
+
+
+def ensure_single_runtime_zone(zone_file, blocks, mapping=None):
+    if len(blocks) > 1:
+        found = ", ".join(block["zone"] for block in blocks)
+        raise EditError(
+            "检测到一个 CoreDNS file 文件包含多个 SOA/$ORIGIN（{}）。CoreDNS 1.11.1 会把运行时 SOA 串到最后一个块；"
+            "请先执行 dns-edit splitzone {}".format(found, zone_file)
+        )
+    if mapping is not None and len(mapping.get("zones") or []) > 1:
+        raise EditError(
+            "Corefile 的一个 file 指令把 {} 映射给多个 zone（{}），但该文件不是多 SOA 可拆分格式；"
+            "请改为每个 zone 一条独立 file 指令".format(zone_file, ", ".join(mapping["zones"]))
+        )
+
+
+def zone_module_main(argv):
+    parser = argparse.ArgumentParser(description="管理独立 zone 文件并同步 Corefile")
+    parser.add_argument("action", choices=("addzone", "delzone", "splitzone"))
+    parser.add_argument("zone_file", help="已由 Corefile 加载的 zone 文件；addzone 时作为新文件命名模板")
+    parser.add_argument("zone", nargs="?", help="完整 zone 名，例如 sse.csindex；splitzone 不需要")
+    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--primary-ip", help="新 zone 的 ns1 地址；默认从 Corefile bind 推导")
+    parser.add_argument("--secondary-ip", action="append", default=[], help="新 zone 的 ns2/ns3 地址，可重复")
+    parser.add_argument("--ttl", type=int, default=3600)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-reload", action="store_true")
+    parser.add_argument("--no-backup", action="store_true")
+    parser.add_argument("-y", "--yes", dest="assume_yes", action="store_true", help="跳过删除确认，仅用于明确的自动化场景")
+    args = parser.parse_args(argv)
+
+    zone_file = os.path.abspath(os.path.normpath(args.zone_file))
+    corefile = os.path.abspath(os.path.normpath(args.corefile))
+    if args.action == "splitzone":
+        if args.zone:
+            raise EditError("splitzone 用法：dns-edit splitzone <共享-zone-file>")
+        zone = None
+    else:
+        if not args.zone:
+            raise EditError("{} 缺少完整 zone 名".format(args.action))
+        zone = parse_fqdn(args.zone)
+    if args.ttl <= 0:
+        raise EditError("TTL 必须是正整数")
+    if not os.path.isfile(zone_file):
+        raise EditError("zone 文件不存在：{}".format(zone_file))
+    if not os.path.isfile(corefile):
+        raise EditError("Corefile 不存在：{}".format(corefile))
+
+    source_marker = find_source_marker(corefile)
+    if source_marker and zone_file == source_marker:
+        return source_zone_module_main(args, corefile, source_marker)
+
+    core_lines, entry = choose_editable_zone_file(corefile, zone_file)
+    zone_lines = read_lines(zone_file)
+    blocks = find_zone_blocks(zone_lines)
+
+    if args.action == "splitzone":
+        if len(blocks) <= 1:
+            raise EditError("{} 仅包含 {} 个 SOA 块，无需拆分".format(zone_file, len(blocks)))
+        block_zones = [canonical_zone(block["zone"]) for block in blocks]
+        missing = [item for item in block_zones if item not in entry["zones"]]
+        if missing:
+            raise EditError("Corefile 未显式加载文件中的 zone：{}".format(", ".join(missing)))
+        plans = []
+        used_paths = set()
+        query_server = entry.get("bind")
+        if not query_server or query_server in ("lo", "localhost"):
+            query_server = "127.0.0.1"
+        can_query_runtime = bool(re.match(r"^[0-9a-fA-F:.]+$", query_server))
+        for block in blocks:
+            block_zone = canonical_zone(block["zone"])
+            new_path = dedicated_zone_path(zone_file, block_zone)
+            if new_path in used_paths or os.path.exists(new_path):
+                raise EditError("拆分目标文件已存在，拒绝覆盖：{}".format(new_path))
+            used_paths.add(new_path)
+            new_lines = extract_zone_block(zone_lines, block)
+            parsed = find_zone_blocks(new_lines)
+            if len(parsed) != 1 or canonical_zone(parsed[0]["zone"]) != block_zone:
+                raise EditError("无法安全提取 zone {}".format(block_zone))
+            runtime_owner, runtime_serial = query_soa(query_server, block_zone) if can_query_runtime else (None, None)
+            serial_floor = max(block["serial"], runtime_serial or block["serial"])
+            old_serial, new_serial = set_serial(new_lines, parsed[0], serial_floor + 1)
+            ok, detail = validate_block(new_lines, parsed[0], block_zone)
+            if not ok:
+                raise EditError("zone {} 校验失败：{}".format(block_zone, detail))
+            plans.append((block_zone, new_path, new_lines, old_serial, new_serial, runtime_owner, runtime_serial))
+        new_core_lines = replace_shared_file_mapping(
+            core_lines, entry, [(item[0], item[1]) for item in plans]
+        )
+        for block_zone, new_path, _, _, _, _, _ in plans:
+            validate_corefile_plan(corefile, new_core_lines, new_path, block_zone, "addzone")
+
+        print("[PLAN] 将共享多-zone文件拆分为一 zone 一文件：{}".format(zone_file))
+        for block_zone, new_path, new_lines, old_serial, new_serial, runtime_owner, runtime_serial in plans:
+            runtime_text = "未查询到" if runtime_serial is None else "{} / {}".format(runtime_owner, runtime_serial)
+            print("[PLAN] {} serial {} -> {}（迁移前运行态 SOA：{}） -> {}".format(
+                block_zone, old_serial, new_serial, runtime_text, new_path))
+            print(format_diff(new_path, [], new_lines).rstrip())
+        print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+        if args.dry_run:
+            print("[DRY-RUN] 未创建文件、未修改 Corefile、未 reload CoreDNS")
+            return 0
+
+        lock_paths = sorted(set([zone_file, corefile] + [item[1] for item in plans]))
+        locks = [lock_for(path) for path in lock_paths]
+        try:
+            changes = [(item[1], None, item[2], zone_file) for item in plans]
+            changes.append((corefile, core_lines, new_core_lines))
+            write_transaction(changes, backup=not args.no_backup)
+            if args.no_reload:
+                print("[OK] 独立 zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                return 0
+            try:
+                print("[OK] {}".format(reload_service(corefile_changed=True)))
+            except Exception as exc:
+                rollback_transaction(changes)
+                try:
+                    reload_service(corefile_changed=True)
+                except Exception:
+                    pass
+                raise EditError("CoreDNS reload 失败，已恢复 Corefile并删除新文件：{}".format(exc))
+            all_ok = True
+            for block_zone, new_path, _, _, new_serial, _, _ in plans:
+                verify_mapping = dict(entry)
+                verify_mapping["file"] = new_path
+                verify_mapping["zones"] = [block_zone]
+                verified, message = verify_local(verify_mapping, block_zone, new_serial)
+                print("[{}] {}".format("OK" if verified else "ERROR", message))
+                all_ok = all_ok and verified
+            if not all_ok:
+                raise EditError("拆分后 SOA 校验失败；文件已保留，请检查 CoreDNS 日志")
+            print("[INFO] 原共享文件保留但 Corefile 已不再加载：{}".format(zone_file))
+            return 0
+        finally:
+            for handle in reversed(locks):
+                handle.close()
+
+    all_mappings = discover_corefile(corefile)
+    for mapping in all_mappings:
+        if zone in mapping["zones"] and not (mapping["file"] == zone_file and args.action == "delzone"):
+            raise EditError("zone {} 已在 Corefile 中加载：{}".format(zone, mapping["file"]))
+    ensure_single_runtime_zone(zone_file, blocks, entry)
+    matching_blocks = [block for block in blocks if canonical_zone(block["zone"]) == zone]
+
+    if args.action == "addzone":
+        if matching_blocks:
+            raise EditError("zone 文件中已存在 $ORIGIN/SOA 块：{}".format(zone))
+        new_zone_path = dedicated_zone_path(zone_file, zone)
+        if os.path.exists(new_zone_path):
+            raise EditError("新 zone 文件已存在，拒绝覆盖：{}".format(new_zone_path))
+        primary = args.primary_ip or entry.get("bind")
+        secondary = list(args.secondary_ip) or list(entry.get("transfers") or [])
+        new_zone_lines, serial = build_zone_block(zone, primary, secondary, args.ttl)
+        new_blocks = find_zone_blocks(new_zone_lines)
+        ok, detail = validate_block(new_zone_lines, new_blocks[0], zone)
+        if not ok:
+            raise EditError("新 zone 校验失败，未修改文件：{}".format(detail))
+        existing_zone = canonical_zone(blocks[0]["zone"])
+        new_core_lines = add_dedicated_corefile_zone(core_lines, entry, zone, new_zone_path, existing_zone)
+        validate_corefile_plan(corefile, new_core_lines, new_zone_path, zone, "addzone")
+        print("[PLAN] action=addzone zone={} new-zone-file={}".format(zone, new_zone_path))
+        print("[PLAN] 同步修改 Corefile={}".format(corefile))
+        print("[CHECK] {}；新 zone serial={}".format(detail, serial))
+        print(format_diff(new_zone_path, [], new_zone_lines).rstrip())
+        print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+        if args.dry_run:
+            print("[DRY-RUN] 未创建 zone 文件、未修改 Corefile、未 reload CoreDNS")
+            return 0
+        lock_paths = sorted(set([zone_file, new_zone_path, corefile]))
+        locks = [lock_for(path) for path in lock_paths]
+        try:
+            changes = [
+                (new_zone_path, None, new_zone_lines, zone_file),
+                (corefile, core_lines, new_core_lines),
+            ]
+            write_transaction(changes, backup=not args.no_backup)
+            if args.no_reload:
+                print("[OK] 新 zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                return 0
+            try:
+                print("[OK] {}".format(reload_service(corefile_changed=True)))
+            except Exception as exc:
+                rollback_transaction(changes)
+                try:
+                    reload_service(corefile_changed=True)
+                except Exception:
+                    pass
+                raise EditError("CoreDNS reload 失败，已恢复 Corefile并删除新文件：{}".format(exc))
+            verify_mapping = dict(entry)
+            verify_mapping["file"] = new_zone_path
+            verify_mapping["zones"] = [zone]
+            verified, message = verify_local(verify_mapping, zone, serial)
+            print("[{}] {}".format("OK" if verified else "ERROR", message))
+            if not verified:
+                raise EditError("新 zone 已写入但运行态 SOA 校验失败，请检查 CoreDNS 日志")
+            if entry.get("transfers"):
+                targets = [item for item in entry["transfers"] if usable_ip(item)]
+                if targets:
+                    print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置".format(", ".join(targets), zone))
+            return 0
+        finally:
+            for handle in reversed(locks):
+                handle.close()
+
+    if len(matching_blocks) != 1:
+        raise EditError("zone 文件中找不到唯一的 $ORIGIN/SOA 块：{}".format(zone))
+    start, end = block_delete_span(zone_lines, matching_blocks[0])
+    preview = "".join(zone_lines[start:end])
+    if not args.dry_run:
+        require_zone_delete_confirmation(zone, preview, args.assume_yes)
+    new_zone_lines = list(zone_lines)
+    del new_zone_lines[start:end]
+    new_core_lines = update_corefile_zone(core_lines, entry, zone, "delzone")
+    validate_corefile_plan(corefile, new_core_lines, zone_file, zone, "delzone")
+    print("[PLAN] action=delzone zone={} zone-file={}".format(zone, zone_file))
+    print("[PLAN] 同步修改 Corefile={}".format(corefile))
+    print("[CHECK] 已定位完整独立 $ORIGIN 块")
+    print(format_diff(zone_file, zone_lines, new_zone_lines).rstrip())
+    print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+    if args.dry_run:
+        print("[DRY-RUN] zone 文件和 Corefile 均未写入，未 reload CoreDNS")
+        return 0
+
+    lock_paths = sorted(set([zone_file, corefile]))
+    locks = [lock_for(path) for path in lock_paths]
+    try:
+        changes = [
+            (zone_file, zone_lines, new_zone_lines),
+            (corefile, core_lines, new_core_lines),
+        ]
+        write_transaction(changes, backup=not args.no_backup)
+        if args.no_reload:
+            print("[OK] zone 文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            return 0
+        try:
+            print("[OK] {}".format(reload_service(corefile_changed=True)))
+        except Exception as exc:
+            rollback_transaction(changes)
+            try:
+                reload_service(corefile_changed=True)
+            except Exception:
+                pass
+            raise EditError("CoreDNS reload 失败，已恢复 zone 文件和 Corefile：{}".format(exc))
+        return 0
+    finally:
+        for handle in reversed(locks):
+            handle.close()
+
+def source_changes(source, old_source_lines, new_source_lines, runtime_plan, existing_runtime=None):
+    """Build a transaction for source + all generated runtime files."""
+    changes = [(source, old_source_lines, new_source_lines)]
+    existing_runtime = existing_runtime or {}
+    for item in runtime_plan:
+        path = item["path"]
+        old = existing_runtime.get(path)
+        if old is None and os.path.exists(path):
+            old = read_lines(path)
+        changes.append((path, old, item["lines"], source))
+    return changes
+
+
+def verify_runtime_plan(plan, mapping_by_zone):
+    all_ok = True
+    for item in plan:
+        mapping = dict(mapping_by_zone[item["zone"]])
+        mapping["file"] = item["path"]
+        mapping["zones"] = [item["zone"]]
+        verified, message = verify_local(mapping, item["zone"], item["serial"])
+        print("[{}] {}".format("OK" if verified else "ERROR", message))
+        all_ok = all_ok and verified
+    return all_ok
+
+
+def enablesource_main(argv):
+    parser = argparse.ArgumentParser(description="将多个独立运行 zone 合并为一个运维源文件")
+    parser.add_argument("action", choices=("enablesource",))
+    parser.add_argument("source_file")
+    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-reload", action="store_true")
+    parser.add_argument("--no-backup", action="store_true")
+    args = parser.parse_args(argv)
+    corefile = os.path.abspath(os.path.normpath(args.corefile))
+    source = os.path.abspath(os.path.normpath(args.source_file))
+    if not os.path.isfile(corefile):
+        raise EditError("Corefile 不存在：{}".format(corefile))
+    existing_marker = find_source_marker(corefile)
+    if existing_marker and existing_marker != source:
+        raise EditError("Corefile 已启用其他源文件：{}".format(existing_marker))
+    mappings = discover_corefile(corefile)
+    direct_lines, direct_entries = direct_source_entries(corefile)
+    direct_keys = {(item["file"], tuple(item["zones"])) for item in direct_entries}
+    discovered_keys = {(item["file"], tuple(item["zones"])) for item in mappings}
+    if direct_keys != discovered_keys:
+        raise EditError("当前 Corefile 含 import/snippet 或无法直接定位的 file 映射，不能安全启用单源模式")
+    if any(len(item.get("zones") or []) != 1 for item in mappings):
+        raise EditError("启用单源模式前，要求当前 Corefile 每条 file 指令只加载一个 zone")
+
+    source_parts = []
+    used_zones = set()
+    for mapping in mappings:
+        zone = canonical_zone(mapping["zones"][0])
+        if zone in used_zones:
+            raise EditError("Corefile 重复加载 zone：{}".format(zone))
+        used_zones.add(zone)
+        path = mapping["file"]
+        if not os.path.isfile(path):
+            raise EditError("Corefile 声明的 zone 文件不存在：{}".format(path))
+        runtime_lines = read_lines(path)
+        blocks = find_zone_blocks(runtime_lines)
+        if len(blocks) != 1 or canonical_zone(blocks[0]["zone"]) != zone:
+            raise EditError("运行文件 {} 必须只包含 zone {} 的一个 SOA 块".format(path, zone))
+        extracted = extract_zone_block(runtime_lines, blocks[0])
+        if source_parts and source_parts[-1][-1:] != ["\n"]:
+            source_parts.append(["\n"])
+        source_parts.append(extracted)
+    new_source_lines = []
+    for part in source_parts:
+        new_source_lines.extend(part)
+        if new_source_lines and new_source_lines[-1].strip():
+            new_source_lines.append("\n")
+    new_source_lines = [line for line in new_source_lines if line is not None]
+    runtime_plan = source_runtime_plan(source, new_source_lines, mappings)
+    new_core_lines = runtime_corefile_lines(corefile, direct_lines, direct_entries, source)
+    new_core_lines = set_source_marker(corefile, new_core_lines, source)
+    old_source_lines = read_lines(source) if os.path.exists(source) else None
+
+    print("[PLAN] 启用单源模式 source={}".format(source))
+    print("[PLAN] 当前 {} 个独立运行文件将合并为一个源文件；源文件只由 dns-edit 维护".format(len(mappings)))
+    print(format_diff(source, old_source_lines or [], new_source_lines).rstrip())
+    print(format_diff(corefile, read_lines(corefile), new_core_lines).rstrip())
+    for item in runtime_plan:
+        print("[PLAN] {} -> {} serial={}".format(item["zone"], item["path"], item["serial"]))
+    if args.dry_run:
+        print("[DRY-RUN] 未写入 source、运行文件或 Corefile，未 reload CoreDNS")
+        return 0
+
+    lock_paths = sorted(set([source, corefile]))
+    locks = [lock_for(path) for path in lock_paths]
+    changes = source_changes(source, old_source_lines, new_source_lines, runtime_plan)
+    changes.append((corefile, read_lines(corefile), new_core_lines))
+    try:
+        write_transaction(changes, backup=not args.no_backup)
+        if args.no_reload:
+            print("[OK] 单源 source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            return 0
+        try:
+            print("[OK] {}".format(reload_service(corefile_changed=True)))
+            mapping_by_zone = {canonical_zone(item["zones"][0]): item for item in mappings}
+            if not verify_runtime_plan(runtime_plan, mapping_by_zone):
+                raise EditError("单源模式启用后 SOA 校验失败")
+        except Exception as exc:
+            rollback_transaction(changes)
+            try:
+                reload_service(corefile_changed=True)
+            except Exception:
+                pass
+            raise EditError("启用单源模式失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
+        return 0
+    finally:
+        for handle in reversed(locks):
+            handle.close()
+
+
+def source_modern_main(args, ctx, fqdn, rrtype, ip_value):
+    mappings = ctx["mappings"]
+    mapping, zone = choose_mapping(mappings, fqdn)
+    source = ctx["source"]
+    source_lines = list(ctx["source_lines"])
+    block = select_block(source_lines, zone, mapping)
+    block_zone = canonical_zone(block["zone"])
+    matches = find_matching_lines(source_lines, block, fqdn, rrtype, ip_value)
+    if args.action == "add":
+        if matches:
+            raise EditError("记录已存在：{} IN {} {}".format(fqdn, rrtype, ip_value))
+        source_lines.insert(block["end"], "{}\tIN\t{}\t{}\n".format(fqdn, rrtype, ip_value))
+        block["end"] += 1
+    else:
+        if not matches:
+            raise EditError("未找到要删除的记录：{}{}".format(fqdn, " IN {} {}".format(rrtype, ip_value) if rrtype else ""))
+        if not args.dry_run:
+            require_delete_confirmation(
+                fqdn,
+                [clean_line(source_lines[index]) for index in matches],
+                bulk=(rrtype is None),
+                assume_yes=args.assume_yes,
+            )
+        for index in reversed(matches):
+            del source_lines[index]
+            block["end"] -= 1
+    old, new = bump_serial(source_lines, block)
+    ok, detail = validate_block(source_lines, block, block_zone)
+    if not ok:
+        raise EditError("zone 校验失败，未修改源文件：{}".format(detail))
+    runtime_plan = source_runtime_plan(source, source_lines, mappings)
+    print("[PLAN] source={} zone={} action={} record={} IN {} {} serial {} -> {}".format(
+        source, block_zone, args.action, fqdn, rrtype or "A/AAAA", ip_value or "*", old, new))
+    print("[CHECK] {}".format(detail))
+    print(format_diff(source, ctx["source_lines"], source_lines).rstrip())
+    for item in runtime_plan:
+        if item["zone"] == block_zone:
+            print(format_diff(item["path"], read_lines(item["path"]) if os.path.exists(item["path"]) else [], item["lines"]).rstrip())
+    if args.dry_run:
+        print("[DRY-RUN] 未写入 source 或运行文件，未 reload CoreDNS")
+        return 0
+    lock = lock_for(source)
+    changes = source_changes(source, ctx["source_lines"], source_lines, runtime_plan)
+    try:
+        write_transaction(changes, backup=not args.no_backup)
+        if args.no_reload:
+            print("[OK] source 和运行文件已更新，未 reload CoreDNS（--no-reload）")
+            return 0
+        try:
+            print("[OK] {}".format(reload_service()))
+            by_zone = {canonical_zone(item["zones"][0]): item for item in mappings}
+            target = next(item for item in runtime_plan if item["zone"] == block_zone)
+            verify_mapping = dict(by_zone[block_zone])
+            verify_mapping["file"] = target["path"]
+            verify_mapping["zones"] = [block_zone]
+            verified, message = verify_local(verify_mapping, block_zone, new)
+            print("[{}] {}".format("OK" if verified else "WARN", message))
+            if not verified:
+                raise EditError("单源模式修改后运行态 SOA 校验失败")
+        except Exception as exc:
+            rollback_transaction(changes)
+            try:
+                reload_service()
+            except Exception:
+                pass
+            raise EditError("CoreDNS reload/校验失败，已恢复 source 和运行文件：{}".format(exc))
+        return 0
+    finally:
+        lock.close()
+
+
+def source_zone_module_main(args, corefile, source):
+    if args.action == "splitzone":
+        raise EditError("单源模式不需要 splitzone；source 文件由 dns-edit 自动编译运行文件")
+    ctx = source_mode_context(corefile)
+    mappings = ctx["mappings"]
+    source_lines = ctx["source_lines"]
+    blocks = source_block_map(source_lines)
+    zone = canonical_zone(args.zone)
+    existing = blocks.get(zone)
+    zone_entries = [item for item in mappings if zone in item.get("zones", [])]
+    if args.action == "addzone":
+        if existing or zone_entries:
+            raise EditError("zone {} 已在单源 source/Corefile 中加载".format(zone))
+        template_mapping = mappings[0]
+        template = next(item for item in ctx["direct_entries"] if item["file"] == template_mapping["file"] and item["zones"] == template_mapping["zones"])
+        if any(item["header_index"] != template["header_index"] for item in ctx["direct_entries"]):
+            raise EditError("新增单源 zone 要求现有运行 file 位于同一个 CoreDNS server block")
+        new_path = runtime_zone_path(source, zone)
+        if os.path.exists(new_path):
+            raise EditError("新运行文件已存在，拒绝覆盖：{}".format(new_path))
+        primary = args.primary_ip or template.get("bind")
+        secondary = list(args.secondary_ip) or list(template.get("transfers") or [])
+        new_zone_lines, serial = build_zone_block(zone, primary, secondary, args.ttl)
+        new_blocks = find_zone_blocks(new_zone_lines)
+        ok, detail = validate_block(new_zone_lines, new_blocks[0], zone)
+        if not ok:
+            raise EditError("新 zone 校验失败，未修改 source：{}".format(detail))
+        new_source_lines = list(source_lines)
+        if new_source_lines and new_source_lines[-1].strip():
+            new_source_lines.append("\n")
+        new_source_lines.extend(new_zone_lines)
+        new_entry = dict(template)
+        new_entry["file"] = new_path
+        new_entry["raw_file"] = new_path
+        new_entry["zones"] = [zone]
+        new_entry["explicit_zones"] = [zone]
+        new_entry["file_has_block"] = False
+        new_mappings = list(mappings) + [new_entry]
+        runtime_plan = source_runtime_plan(source, new_source_lines, new_mappings)
+        new_core_lines = add_dedicated_corefile_zone(
+            ctx["direct_lines"], template, zone, new_path, canonical_zone(template["zones"][0])
+        )
+        new_core_lines = set_source_marker(corefile, new_core_lines, source)
+        validate_corefile_plan(corefile, new_core_lines, new_path, zone, "addzone")
+        print("[PLAN] action=addzone source={} zone={} runtime={}".format(source, zone, new_path))
+        print("[CHECK] {}；新 zone serial={}".format(detail, serial))
+        print(format_diff(source, source_lines, new_source_lines).rstrip())
+        print(format_diff(corefile, ctx["direct_lines"], new_core_lines).rstrip())
+        if args.dry_run:
+            print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 reload CoreDNS")
+            return 0
+        locks = [lock_for(path) for path in sorted(set([source, corefile]))]
+        changes = source_changes(source, source_lines, new_source_lines, runtime_plan)
+        changes.append((corefile, ctx["direct_lines"], new_core_lines))
+        try:
+            write_transaction(changes, backup=not args.no_backup)
+            if args.no_reload:
+                print("[OK] source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+                return 0
+            try:
+                print("[OK] {}".format(reload_service(corefile_changed=True)))
+                verify_mapping = dict(template)
+                verify_mapping["file"] = new_path
+                verify_mapping["zones"] = [zone]
+                verified, message = verify_local(verify_mapping, zone, serial)
+                print("[{}] {}".format("OK" if verified else "ERROR", message))
+                if not verified:
+                    raise EditError("新增 zone 后运行态 SOA 校验失败")
+            except Exception as exc:
+                rollback_transaction(changes)
+                try:
+                    reload_service(corefile_changed=True)
+                except Exception:
+                    pass
+                raise EditError("新增单源 zone 失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
+            return 0
+        finally:
+            for handle in reversed(locks):
+                handle.close()
+
+    if not existing or len(zone_entries) != 1:
+        raise EditError("单源 source/Corefile 中找不到唯一 zone：{}".format(zone))
+    entry_mapping = zone_entries[0]
+    entry = next(item for item in ctx["direct_entries"] if item["file"] == entry_mapping["file"] and item["zones"] == entry_mapping["zones"])
+    start, end = block_delete_span(source_lines, existing)
+    preview = "".join(source_lines[start:end])
+    if not args.dry_run:
+        require_zone_delete_confirmation(zone, preview, args.assume_yes)
+    new_source_lines = list(source_lines)
+    del new_source_lines[start:end]
+    new_core_lines = update_corefile_zone(ctx["direct_lines"], entry, zone, "delzone")
+    new_core_lines = set_source_marker(corefile, new_core_lines, source)
+    remaining = [item for item in mappings if canonical_zone(item["zones"][0]) != zone]
+    runtime_plan = source_runtime_plan(source, new_source_lines, remaining) if remaining else []
+    validate_corefile_plan(corefile, new_core_lines, entry["file"], zone, "delzone")
+    print("[PLAN] action=delzone source={} zone={} runtime={}".format(source, zone, entry["file"]))
+    print(format_diff(source, source_lines, new_source_lines).rstrip())
+    print(format_diff(corefile, ctx["direct_lines"], new_core_lines).rstrip())
+    if args.dry_run:
+        print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 reload CoreDNS")
+        return 0
+    locks = [lock_for(path) for path in sorted(set([source, corefile]))]
+    changes = source_changes(source, source_lines, new_source_lines, runtime_plan)
+    changes.append((entry["file"], read_lines(entry["file"]), None))
+    changes.append((corefile, ctx["direct_lines"], new_core_lines))
+    try:
+        write_transaction(changes, backup=not args.no_backup)
+        if args.no_reload:
+            print("[OK] source、运行文件和 Corefile 已更新，未 reload CoreDNS（--no-reload）")
+            return 0
+        try:
+            print("[OK] {}".format(reload_service(corefile_changed=True)))
+        except Exception as exc:
+            rollback_transaction(changes)
+            try:
+                reload_service(corefile_changed=True)
+            except Exception:
+                pass
+            raise EditError("删除单源 zone 后 reload 失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
+        return 0
+    finally:
+        for handle in reversed(locks):
+            handle.close()
+
+
+def print_source_mappings(corefile, mappings, source):
+    print("Corefile: {}".format(corefile))
+    print("Source: {}".format(source))
+    for mapping in mappings:
+        zone = ", ".join(mapping["zones"])
+        print("- {} -> source block; runtime={}".format(zone, mapping["file"]))
+
+
 def modern_main(argv):
     parser = argparse.ArgumentParser(description="CoreDNS Corefile-aware DNS zone editor")
     parser.add_argument("action", choices=("add", "del", "list"))
@@ -728,12 +1934,18 @@ def modern_main(argv):
     if not os.path.isfile(args.corefile):
         raise EditError("Corefile 不存在：{}".format(args.corefile))
     mappings = discover_corefile(args.corefile)
+    source_ctx = source_mode_context(args.corefile, mappings) if find_source_marker(args.corefile) else None
     if args.action == "list":
-        print_mappings(args.corefile, mappings)
+        if source_ctx:
+            print_source_mappings(args.corefile, mappings, source_ctx["source"])
+        else:
+            print_mappings(args.corefile, mappings)
         return 0
     if not args.values:
         raise EditError("缺少域名/IP 参数")
     fqdn, rrtype, ip_value = parse_new_record(args.values, args.action)
+    if source_ctx:
+        return source_modern_main(args, source_ctx, fqdn, rrtype, ip_value)
     mapping, zone = choose_mapping(mappings, fqdn)
     if not os.path.isfile(mapping["file"]):
         raise EditError("Corefile 声明的 zone 文件不存在：{}".format(mapping["file"]))
@@ -741,6 +1953,8 @@ def modern_main(argv):
     lock = None if args.dry_run else lock_for(mapping["file"])
     try:
         lines = read_lines(mapping["file"])
+        all_blocks = find_zone_blocks(lines)
+        ensure_single_runtime_zone(mapping["file"], all_blocks, mapping)
         block = select_block(lines, zone, mapping)
         # Use the actual detected block zone for relative-record matching.
         block_zone = canonical_zone(block["zone"])
@@ -795,9 +2009,13 @@ def modern_main(argv):
 
 def main(argv):
     if not argv:
-        raise EditError("用法：dns-edit add <FQDN> <IP>，或 dns-edit <zone-file> add <record>")
+        raise EditError("用法：dns-edit add <FQDN> <IP>；dns-edit enablesource <source-file>；dns-edit addzone <source-file> <zone>")
     if argv[0] in ("add", "del", "list"):
         return modern_main(argv)
+    if argv[0] == "enablesource":
+        return enablesource_main(argv)
+    if argv[0] in ("addzone", "delzone", "splitzone"):
+        return zone_module_main(argv)
     return legacy_main(argv)
 
 

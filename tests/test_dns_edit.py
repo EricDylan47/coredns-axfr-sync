@@ -88,6 +88,24 @@ class DnsEditTest(unittest.TestCase):
             self.fail("TTY command unexpectedly succeeded: {}\noutput={}".format(args, output))
         return proc.returncode, output
 
+    def make_independent_zones(self):
+        source = self.write("records.db", zone("old.invalid", 2020010101, "stale IN A 192.0.2.1"))
+        base = self.write("zones/csindex.db", zone("csindex", 2026072406, "codex-sync-20260724 IN A 192.0.2.246"))
+        child = self.write("zones/sse.csindex.db", zone("sse.csindex", 2026072405, "api IN A 192.0.2.50"))
+        core = self.write(
+            "Corefile",
+            "csindex:53 sse.csindex:53 {{\n bind 10.200.101.200\n file {} csindex\n file {} sse.csindex\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base, child),
+        )
+        return source, base, child, core
+
+    def enable_single_source(self):
+        source, base, child, core = self.make_independent_zones()
+        self.run_cmd(
+            "enablesource", source, "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        return source, base, child, core
+
     def test_single_zone_add_and_duplicate_rejection(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072301, "www IN A 192.0.2.20"))
         core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
@@ -111,7 +129,7 @@ class DnsEditTest(unittest.TestCase):
         self.assertIn("api.dev.example.test.\tIN\tA\t192.0.2.44", dev.read_text())
         self.assertIn("2026072306", dev.read_text())
 
-    def test_same_file_multiple_zone_blocks(self):
+    def test_same_file_multiple_zone_blocks_are_rejected_until_split(self):
         content = zone("example.test", 2026072301, "www IN A 192.0.2.20") + "\n" + zone(
             "dev.example.test", 2026072307, "api IN A 192.0.2.40"
         )
@@ -120,12 +138,29 @@ class DnsEditTest(unittest.TestCase):
             "Corefile",
             ".:53 {{\n file {} example.test dev.example.test\n}}\n".format(multi),
         )
-        self.run_cmd("add", "new.dev.example.test", "2001:db8::10", "--corefile", core, "--no-reload", "--no-backup")
-        text = multi.read_text()
-        first, second = text.split("$ORIGIN dev.example.test.", 1)
-        self.assertIn("2026072301", first)
-        self.assertIn("2026072308", second)
-        self.assertIn("new.dev.example.test.\tIN\tAAAA\t2001:db8::10", second)
+        proc = self.run_cmd(
+            "add", "new.dev.example.test", "2001:db8::10",
+            "--corefile", core, "--no-reload", "--no-backup", ok=False,
+        )
+        self.assertIn("splitzone", proc.stderr)
+        self.assertEqual(content, multi.read_text())
+
+        self.run_cmd("splitzone", multi, "--corefile", core, "--no-reload", "--no-backup")
+        base = multi.with_name("multi.example.test.zone")
+        dev = multi.with_name("multi.dev.example.test.zone")
+        self.assertTrue(base.exists())
+        self.assertTrue(dev.exists())
+        self.assertIn("file {} example.test.".format(base), core.read_text())
+        self.assertIn("file {} dev.example.test.".format(dev), core.read_text())
+        self.assertEqual(content, multi.read_text())
+
+        self.run_cmd(
+            "add", "new.dev.example.test", "2001:db8::10",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.assertIn("2026072302", base.read_text())
+        self.assertIn("2026072309", dev.read_text())
+        self.assertIn("new.dev.example.test.\tIN\tAAAA\t2001:db8::10", dev.read_text())
 
     def test_delete_relative_record_by_fqdn(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072310, "api IN A 192.0.2.40"))
@@ -212,6 +247,268 @@ class DnsEditTest(unittest.TestCase):
         proc = self.run_cmd("list", "--corefile", core)
         self.assertIn("imported.test.", proc.stdout)
         self.assertIn(str(zfile), proc.stdout)
+
+    def test_addzone_creates_dedicated_file_and_updates_corefile(self):
+        zfile = self.write("zones/records.db", zone("csindex", 2026072401))
+        core = self.write(
+            "Corefile",
+            "csindex:53 {{\n bind 10.200.101.200\n file {}\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(zfile),
+        )
+        proc = self.run_cmd(
+            "addzone", zfile, "sse.csindex", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        newfile = zfile.with_name("records.sse.csindex.db")
+        self.assertNotIn("$ORIGIN sse.csindex.", zfile.read_text())
+        self.assertTrue(newfile.exists())
+        ztext = newfile.read_text()
+        ctext = core.read_text()
+        self.assertIn("$ORIGIN sse.csindex.", ztext)
+        self.assertIn("2026072401 ; serial", ztext)
+        self.assertIn("ns1 IN  A    10.200.101.200", ztext)
+        self.assertIn("ns2 IN  A    10.200.101.201", ztext)
+        self.assertIn("csindex:53 sse.csindex:53 {", ctext)
+        self.assertIn("file {} csindex.".format(zfile), ctext)
+        self.assertIn("file {} sse.csindex.".format(newfile), ctext)
+        self.assertIn("zone=sse.csindex.", proc.stdout)
+
+    def test_addzone_dry_run_and_duplicate_are_safe(self):
+        zfile = self.write("zones/records.db", zone("csindex", 2026072401))
+        core = self.write(
+            "Corefile",
+            "csindex:53 {{\n bind 10.200.101.200\n file {}\n}}\n".format(zfile),
+        )
+        old_zone = zfile.read_text()
+        old_core = core.read_text()
+        newfile = zfile.with_name("records.sse.csindex.db")
+        proc = self.run_cmd(
+            "addzone", zfile, "sse.csindex", "--corefile", core, "--dry-run",
+        )
+        self.assertIn("[DRY-RUN]", proc.stdout)
+        self.assertEqual(old_zone, zfile.read_text())
+        self.assertEqual(old_core, core.read_text())
+        self.assertFalse(newfile.exists())
+
+        self.run_cmd(
+            "addzone", zfile, "sse.csindex", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        changed_core = core.read_text()
+        changed_new = newfile.read_text()
+        proc = self.run_cmd(
+            "addzone", zfile, "sse.csindex", "--corefile", core,
+            "--no-reload", ok=False,
+        )
+        self.assertIn("已在 Corefile 中加载", proc.stderr)
+        self.assertEqual(old_zone, zfile.read_text())
+        self.assertEqual(changed_core, core.read_text())
+        self.assertEqual(changed_new, newfile.read_text())
+
+    def test_addzone_root_block_keeps_root_header(self):
+        zfile = self.write("zones/records.db", zone("csindex", 2026072401))
+        core = self.write(
+            "Corefile",
+            ".:53 {{\n bind 10.200.101.200\n file {} csindex\n}}\n".format(zfile),
+        )
+        self.run_cmd(
+            "addzone", zfile, "sse.csindex", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        newfile = zfile.with_name("records.sse.csindex.db")
+        ctext = core.read_text()
+        self.assertIn(".:53 {", ctext)
+        self.assertNotIn("sse.csindex:53", ctext)
+        self.assertIn("file {} csindex".format(zfile), ctext)
+        self.assertIn("file {} sse.csindex.".format(newfile), ctext)
+
+    def test_delzone_requires_exact_zone_and_updates_corefile(self):
+        csfile = self.write("zones/csindex.db", zone("csindex", 2026072401))
+        ssefile = self.write("zones/sse.csindex.db", zone("sse.csindex", 2026072401))
+        core = self.write(
+            "Corefile",
+            "csindex:53 sse.csindex:53 {{\n bind 10.200.101.200\n file {} csindex\n file {} sse.csindex\n}}\n".format(csfile, ssefile),
+        )
+        old_zone = ssefile.read_text()
+        old_core = core.read_text()
+        _, output = self.run_tty_cmd(
+            "delzone", ssefile, "sse.csindex", "--corefile", core,
+            "--no-reload", "--no-backup", input_data="wrong.csindex\n", ok=False,
+        )
+        self.assertIn("HIGH RISK", output)
+        self.assertEqual(old_zone, ssefile.read_text())
+        self.assertEqual(old_core, core.read_text())
+
+        self.run_tty_cmd(
+            "delzone", ssefile, "sse.csindex", "--corefile", core,
+            "--no-reload", "--no-backup", input_data="sse.csindex\n",
+        )
+        self.assertNotIn("$ORIGIN sse.csindex.", ssefile.read_text())
+        self.assertNotIn("sse.csindex", core.read_text())
+        self.assertIn("csindex:53 {", core.read_text())
+        self.assertIn(str(csfile), core.read_text())
+
+    def test_addzone_rejects_imported_corefile_edit(self):
+        zfile = self.write("zones/imported.db", zone("imported.test", 2026072401))
+        self.write(
+            "parts/zone.conf",
+            "imported.test:53 {{\n bind 192.0.2.10\n file {}\n}}\n".format(zfile),
+        )
+        core = self.write("Corefile", "import parts/*.conf\n")
+        proc = self.run_cmd(
+            "addzone", zfile, "new.test", "--corefile", core,
+            "--no-reload", ok=False,
+        )
+        self.assertIn("import/snippet", proc.stderr)
+        self.assertNotIn("$ORIGIN new.test.", zfile.read_text())
+
+    def test_enablesource_dry_run_then_migrates_from_loaded_files(self):
+        source, base, child, core = self.make_independent_zones()
+        old_source = source.read_text()
+        old_core = core.read_text()
+        proc = self.run_cmd("enablesource", source, "--corefile", core, "--dry-run")
+        self.assertIn("[DRY-RUN]", proc.stdout)
+        self.assertEqual(old_source, source.read_text())
+        self.assertEqual(old_core, core.read_text())
+        self.assertFalse((self.root / ".dns-edit-runtime").exists())
+
+        self.run_cmd(
+            "enablesource", source, "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        source_text = source.read_text()
+        core_text = core.read_text()
+        base_runtime = self.root / ".dns-edit-runtime" / "records.csindex.db"
+        child_runtime = self.root / ".dns-edit-runtime" / "records.sse.csindex.db"
+        self.assertIn("# dns-edit-source: {}".format(source), core_text)
+        self.assertIn(str(base_runtime), core_text)
+        self.assertIn(str(child_runtime), core_text)
+        self.assertNotIn("old.invalid", source_text)
+        self.assertIn("2026072406", source_text)
+        self.assertIn("codex-sync-20260724 IN A 192.0.2.246", source_text)
+        self.assertIn("2026072405", source_text)
+        self.assertIn("AUTO-GENERATED BY dns-edit", base_runtime.read_text())
+        self.assertIn("SOURCE: {}".format(source), child_runtime.read_text())
+        self.assertEqual("2026072406" in base.read_text(), True)
+
+    def test_single_source_add_uses_longest_suffix_and_regenerates_runtime(self):
+        source, _, _, core = self.enable_single_source()
+        base_runtime = self.root / ".dns-edit-runtime" / "records.csindex.db"
+        child_runtime = self.root / ".dns-edit-runtime" / "records.sse.csindex.db"
+        old_base_runtime = base_runtime.read_text()
+        self.run_cmd(
+            "add", "new.sse.csindex", "192.0.2.77", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        text = source.read_text()
+        self.assertIn("new.sse.csindex.\tIN\tA\t192.0.2.77", text)
+        self.assertIn("2026072406", child_runtime.read_text())
+        self.assertIn("new.sse.csindex.\tIN\tA\t192.0.2.77", child_runtime.read_text())
+        self.assertEqual(old_base_runtime, base_runtime.read_text())
+        self.assertEqual(text.count("2026072406"), 2)
+
+    def test_single_source_list_shows_source_and_runtime(self):
+        source, _, _, core = self.enable_single_source()
+        proc = self.run_cmd("list", "--corefile", core)
+        self.assertIn("Source: {}".format(source), proc.stdout)
+        self.assertIn("source block; runtime=", proc.stdout)
+        self.assertIn("records.sse.csindex.db", proc.stdout)
+
+    def test_single_source_delete_keeps_high_risk_confirmation(self):
+        source, _, _, core = self.enable_single_source()
+        old_source = source.read_text()
+        proc = self.run_cmd(
+            "del", "api.sse.csindex", "192.0.2.50", "--corefile", core,
+            "--no-reload", "--no-backup", ok=False,
+        )
+        self.assertIn("需要交互确认", proc.stderr)
+        self.assertEqual(old_source, source.read_text())
+        self.run_cmd(
+            "del", "api.sse.csindex", "192.0.2.50", "--corefile", core,
+            "--no-reload", "--no-backup", "--yes",
+        )
+        self.assertNotIn("api IN A 192.0.2.50", source.read_text())
+        runtime = self.root / ".dns-edit-runtime" / "records.sse.csindex.db"
+        self.assertNotIn("api IN A 192.0.2.50", runtime.read_text())
+
+    def test_single_source_addzone_and_delzone_update_source_runtime_corefile(self):
+        source, _, _, core = self.enable_single_source()
+        self.run_cmd(
+            "addzone", source, "new.csindex", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        runtime = self.root / ".dns-edit-runtime" / "records.new.csindex.db"
+        self.assertTrue(runtime.exists())
+        self.assertIn("$ORIGIN new.csindex.", source.read_text())
+        self.assertIn(str(runtime), core.read_text())
+        old_source = source.read_text()
+        old_core = core.read_text()
+        _, output = self.run_tty_cmd(
+            "delzone", source, "new.csindex", "--corefile", core,
+            "--no-reload", "--no-backup", input_data="wrong.csindex\n", ok=False,
+        )
+        self.assertIn("HIGH RISK", output)
+        self.assertEqual(old_source, source.read_text())
+        self.assertEqual(old_core, core.read_text())
+        self.run_tty_cmd(
+            "delzone", source, "new.csindex", "--corefile", core,
+            "--no-reload", "--no-backup", input_data="new.csindex\n",
+        )
+        self.assertFalse(runtime.exists())
+        self.assertNotIn("$ORIGIN new.csindex.", source.read_text())
+        self.assertNotIn("new.csindex", core.read_text())
+
+    def test_enablesource_restarts_when_corefile_changes(self):
+        source, _, _, core = self.make_independent_zones()
+        bindir = self.root / "restart-bin"
+        bindir.mkdir()
+        action_log = self.root / "systemctl-action.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\n' \"$*\" > {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        dig = bindir / "dig"
+        dig.write_text(textwrap.dedent(
+            """\
+            #!/bin/sh
+            case "$2" in
+              csindex.) echo 'csindex. 300 IN SOA ns1.csindex. hostmaster.csindex. 2026072406 3600 1800 604800 300' ;;
+              sse.csindex.) echo 'sse.csindex. 300 IN SOA ns1.sse.csindex. hostmaster.sse.csindex. 2026072405 3600 1800 604800 300' ;;
+              *) exit 1 ;;
+            esac
+            """
+        ))
+        dig.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        proc = self.run_cmd(
+            "enablesource", source, "--corefile", core, "--no-backup", env=env,
+        )
+        self.assertIn("restart coredns", action_log.read_text())
+        self.assertIn("Corefile 已重新加载", proc.stdout)
+
+    def test_single_source_reload_failure_rolls_back_source_and_runtime(self):
+        source, _, _, core = self.enable_single_source()
+        runtime = self.root / ".dns-edit-runtime" / "records.csindex.db"
+        old_source = source.read_text()
+        old_runtime = runtime.read_text()
+        bindir = self.root / "failing-bin"
+        bindir.mkdir()
+        systemctl = bindir / "systemctl"
+        systemctl.write_text("#!/bin/sh\nexit 1\n")
+        systemctl.chmod(0o755)
+        pidof = bindir / "pidof"
+        pidof.write_text("#!/bin/sh\nexit 1\n")
+        pidof.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        proc = self.run_cmd(
+            "add", "rollback.csindex", "192.0.2.88", "--corefile", core,
+            "--no-backup", env=env, ok=False,
+        )
+        self.assertIn("已恢复 source 和运行文件", proc.stderr)
+        self.assertEqual(old_source, source.read_text())
+        self.assertEqual(old_runtime, runtime.read_text())
 
     def test_legacy_interface_is_retained(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
