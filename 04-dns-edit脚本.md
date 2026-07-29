@@ -17,7 +17,7 @@
 
 每个文件只维护一个 `$ORIGIN`/SOA 块，并拥有独立 serial。CoreDNS 通过 Master Corefile 中的独立 `file` 指令加载这些文件，规避 CoreDNS 1.14.6 多 SOA 共享文件可能导致的 SOA 串区。
 
-脚本只在 Master 上运行。Slave 只通过 AXFR/IXFR 获取已配置 zone 的数据；新增或删除 zone 后，Slave 仍需要手工维护对应的 `secondary` server block。`delzone` 会删除独立文件并默认留下 `.bak`；同名 zone 重建时会综合 `.bak` 与可查询的 Slave SOA，确保新 serial 高于已发现的旧 serial。
+脚本默认只在 Master 上运行。Slave 的 zone 数据只通过 AXFR/IXFR 获取；`addzone` 默认仍需手工维护 Slave `secondary` server block，但在 SSH 互通时可显式使用 `--sync-slave` 自动尝试新增配置并 restart Slave。`delzone` 的 Slave 配置删除仍需人工处理。`delzone` 会删除独立文件并默认留下 `.bak`；同名 zone 重建时会综合 `.bak` 与可查询的 Slave SOA，确保新 serial 高于已发现的旧 serial。
 
 ## 二、命令总览
 
@@ -184,6 +184,18 @@ dns-edit addzone /etc/coredns/zones new.example.lab \
   --secondary-ip 10.200.101.201
 ```
 
+SSH 互通时可自动尝试增加 Slave `secondary` block：
+
+```bash
+# best-effort：远端失败时 Master 保持成功并输出 WARN
+dns-edit addzone /etc/coredns/zones new.example.lab --sync-slave
+
+# strict：远端写入或 restart 失败时回滚 Master 文件/Corefile
+dns-edit addzone /etc/coredns/zones new.example.lab --require-slave-sync
+```
+
+实现流程为：从 Master `transfer { to ... }` 提取 Slave IP；使用 `BatchMode=yes` SSH 读取远端 Corefile；检查顶层 zone 是否已存在；追加独立 block；远端加锁、原子替换、备份并 restart。远端 restart 失败会恢复旧 Corefile。`--dry-run` 只显示远端差异，`--no-reload` 不重启两端。Slave Corefile 含 `import` 时拒绝自动写入，避免无法检查导入配置中的重复 zone。
+
 如果当前仍是 source/runtime 模式，目录形式的 `addzone` 会拒绝执行，先迁移：
 
 ```bash
@@ -204,7 +216,7 @@ ssh -t root@10.200.101.200 dns-edit delzone /etc/coredns/zones sse.example.lab
 dns-edit delzone /etc/coredns/zones sse.example.lab --yes
 ```
 
-成功后会删除对应 `db.sse.example.lab` 文件和 Master Corefile 中的 zone 映射，并 restart Master CoreDNS。Slave 的 `secondary` 配置需要人工同步删除并 restart。
+成功后会删除对应 `db.sse.example.lab` 文件和 Master Corefile 中的 zone 映射，并 restart Master CoreDNS。当前自动 SSH 功能只覆盖 `addzone`；Slave 的 `secondary` 配置删除需要人工同步并 restart。
 
 ### 5.3 `enabledirect`：从旧 runtime 迁移
 
@@ -228,7 +240,7 @@ dns-edit enabledirect /etc/coredns/zones \
 - 同一个运行文件包含多个 SOA 时，普通编辑会拒绝，先执行 `splitzone`；
 - 同一个 zone 被多个文件加载时拒绝猜测；
 - Corefile 只能通过 import/snippet 引入时，涉及写 Corefile 的命令会拒绝；
-- `addzone` 会修改 Master Corefile，但不会修改 Slave Corefile；
+- `addzone` 默认只修改 Master；加 `--sync-slave` 后会通过 SSH 读取并尝试修改 Slave Corefile，再按需 restart Slave；
 - `del`、`delzone` 默认二次确认；
 - 默认保留 `.bak`，可用 `--no-backup` 关闭；
 - `--no-reload` 仅适合测试，生产不要跳过 restart。
@@ -245,6 +257,13 @@ dns-edit enabledirect /etc/coredns/zones \
 --primary-ip IP       addzone 新 zone 的 ns1 地址
 --secondary-ip IP     addzone 新 zone 的 ns2/ns3 地址，可重复
 --ttl N               addzone 新 zone TTL
+--sync-slave          addzone 时按 transfer 目标通过 SSH 尝试同步 Slave Corefile
+--require-slave-sync  要求 Slave 同步成功，否则回滚本次 Master addzone
+--ssh-user USER       Slave SSH 用户，默认 root
+--ssh-port N          Slave SSH 端口，默认 22
+--ssh-timeout N       SSH 连接超时秒数，默认 5
+--slave-corefile PATH Slave Corefile，默认 /etc/coredns/Corefile
+--slave-service NAME  Slave systemd 服务，默认 coredns
 ```
 
 ## 八、历史接口
@@ -261,4 +280,4 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```
 
-当前测试覆盖 30 项：普通记录增删、最长后缀、直接 zone 文件 `addzone/delzone`、`enabledirect` 迁移、`dns-edit list` 的 zone 元数据和条目展示、source/runtime 兼容、高危确认、事务回滚、splitzone、import/snippet、根 server block 和历史接口兼容。
+当前测试覆盖 36 项：普通记录增删、最长后缀、直接 zone 文件 `addzone/delzone`、`enabledirect` 迁移、`dns-edit list` 的 zone 元数据和条目展示、source/runtime 兼容、高危确认、事务回滚、splitzone、import/snippet、根 server block、历史接口兼容，以及 `--sync-slave` 的 dry-run、写入、重复检测、best-effort 失败和 strict 回滚。

@@ -1,6 +1,13 @@
 # CoreDNS AXFR 主备同步方案
 
-基于 CoreDNS 原生 AXFR/IXFR 协议（RFC 1996 / RFC 5936）实现主备 DNS 同步，**不依赖 rsync 或 SSH 推送 zone 文件**。
+基于 CoreDNS 原生 AXFR/IXFR 协议（RFC 1996 / RFC 5936）实现主备 DNS 同步，**不依赖 rsync 或 SSH 推送 zone 文件**。当前交付版本使用 **CoreDNS 1.14.6**，推荐采用 **一 zone 一可见独立文件** 的管理方式。
+
+## 版本与交付物
+
+- `coredns`：CoreDNS 1.14.6，Linux x86_64 可执行文件；
+- `dns-edit`：Python 3 单文件运维脚本，可直接安装到 `/usr/local/bin/dns-edit`；
+- `dns-edit.sh`：与 `dns-edit` 内容一致的兼容文件；
+- 推荐模式：每个 zone 使用独立的 `db.<zone>` 文件，并在 Master/Slave Corefile 中使用独立 server block。
 
 ## 文档
 
@@ -8,6 +15,8 @@
 - [02-记录管理使用文档.md](02-记录管理使用文档.md) —— 日常记录、zone 模块和 `dns-edit list`
 - [03-测试记录.md](03-测试记录.md) —— 实测日志、关键时间线、问题复盘
 - [04-dns-edit脚本.md](04-dns-edit脚本.md) —— `dns-edit` 命令和实现边界
+- [CoreDNS-DNS条目维护操作手册-Ver1.0.docx](CoreDNS-DNS条目维护操作手册-Ver1.0.docx) —— 按正式模板编写的 DNS 条目维护手册
+- [CoreDNS主备同步系统安装部署手册-精简版.doc](CoreDNS主备同步系统安装部署手册-精简版.doc) —— 精简版安装部署手册
 
 ## 架构
 
@@ -28,11 +37,11 @@ Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block�
     └── db.other.lab
 ```
 
-每个文件拥有自己的 `$ORIGIN`、SOA 和 serial。`dns-edit addzone` 会创建文件并自动把对应 `file` 指令加入 Master Corefile；Slave 仍需手工增加对应的 `secondary` server block，因为 AXFR 只同步已配置 zone 的数据，不会自动创建 CoreDNS 配置模块。
+每个文件拥有自己的 `$ORIGIN`、SOA 和 serial。`dns-edit addzone` 会创建文件并自动把对应 `file` 指令加入 Master Corefile。默认仍不改 Slave；如果 Master 与 Slave 可通过 SSH 互通，可显式使用 `--sync-slave` 自动尝试追加 Slave `secondary` block。AXFR/IXFR 的 zone 数据传输仍完全走 DNS 协议，不依赖 SSH。
 
 ## `dns-edit` 快速使用
 
-`dns-edit` 是 Python 3 脚本，安装在 Master，默认读取 `/etc/coredns/Corefile`。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入并 restart CoreDNS。
+`dns-edit` 是 Python 3 单文件脚本，安装在 Master，默认读取 `/etc/coredns/Corefile`。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入并 restart CoreDNS。
 
 ```bash
 # 安装到 Master
@@ -57,6 +66,10 @@ ssh -t root@10.200.101.200 dns-edit del newapp.example.lab 10.200.101.100
 # 在 zone 目录中创建可见独立文件，并自动修改 Master Corefile
 dns-edit addzone /etc/coredns/zones sse.example.lab --dry-run
 dns-edit addzone /etc/coredns/zones sse.example.lab
+
+# SSH 互通时自动尝试增加 Slave secondary；严格模式失败会回滚 Master
+dns-edit addzone /etc/coredns/zones new.example.lab --sync-slave
+dns-edit addzone /etc/coredns/zones strict.example.lab --require-slave-sync
 
 # 多个可继承模板时，明确指定模板 zone
 dns-edit addzone /etc/coredns/zones new.example.lab --template-zone example.lab
@@ -125,5 +138,15 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 - `addzone`/`delzone` 会同时修改 Master Corefile，因此也会 restart Master CoreDNS；`delzone` 会删除独立 zone 文件并默认保留 `.bak`；
 - 删除后重建同名 zone 时，`addzone` 会使用 `.bak` 和可查询的 transfer 目标 SOA 计算 serial 下限，避免 Slave 因 serial 倒退保留旧数据；
 - `del`、`delzone` 默认需要交互确认，自动化必须显式使用 `--yes` 并经过审批；
-- Slave 不会因 AXFR 自动创建或删除新的 `secondary` server block；新增/删除 zone 后需要人工同步 Slave Corefile 并 restart Slave；
-- 每个 zone 必须保持独立 serial，主从验证应同时检查 SOA owner、serial 和记录查询结果。
+- Slave 不会因 AXFR 自动创建或删除新的 `secondary` server block；`addzone` 默认仍需人工同步，但可用 `--sync-slave` 通过 SSH 自动尝试追加并 restart Slave；`delzone` 删除 Slave 模块仍需人工处理；
+- 每个 zone 必须保持独立 serial，主从验证应同时检查 SOA owner、serial 和记录查询结果；`--sync-slave` 只负责配置模块，不替代 AXFR/IXFR。
+
+## 自动化测试
+
+在项目根目录执行：
+
+```bash
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+```
+
+当前自动化测试共 **36 项**，覆盖普通记录增删、最长 zone 后缀匹配、`addzone`/`delzone`、`enabledirect` 迁移、`dns-edit list`、旧 source/runtime 兼容、高危操作确认、事务回滚，以及 Slave SSH 同步的 dry-run、best-effort 和 strict 回滚路径。

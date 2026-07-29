@@ -88,6 +88,67 @@ class DnsEditTest(unittest.TestCase):
             self.fail("TTY command unexpectedly succeeded: {}\noutput={}".format(args, output))
         return proc.returncode, output
 
+    def fake_ssh_env(self, remote_core, fail_read=False, fail_write=False):
+        """Return an environment whose ssh command emulates one remote Slave."""
+        bindir = self.root / "fake-ssh-bin"
+        bindir.mkdir(exist_ok=True)
+        log = self.root / "fake-ssh.log"
+        ssh = bindir / "ssh"
+        ssh.write_text(textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import base64
+            import os
+            import shlex
+            import sys
+
+            remote = os.environ["FAKE_SSH_COREFILE"]
+            log = os.environ["FAKE_SSH_LOG"]
+            args = sys.argv[1:]
+            with open(log, "a") as handle:
+                handle.write("argv=" + " ".join(args) + "\\n")
+            if "cat" in args:
+                if os.environ.get("FAKE_SSH_FAIL_READ") == "1":
+                    sys.stderr.write("simulated ssh read failure\\n")
+                    sys.exit(20)
+                with open(remote) as handle:
+                    sys.stdout.write(handle.read())
+                sys.exit(0)
+
+            script = sys.stdin.read()
+            if os.environ.get("FAKE_SSH_FAIL_WRITE") == "1":
+                sys.stderr.write("simulated ssh write failure\\n")
+                sys.exit(21)
+            payload = None
+            for line in script.splitlines():
+                try:
+                    parts = shlex.split(line)
+                except ValueError:
+                    continue
+                if len(parts) >= 6 and parts[0] == "printf" and parts[1] == "%s" and "base64" in parts:
+                    payload = parts[2]
+                    break
+            if payload is None:
+                sys.stderr.write("payload not found\\n")
+                sys.exit(22)
+            with open(remote, "wb") as handle:
+                handle.write(base64.b64decode(payload))
+            with open(log, "a") as handle:
+                handle.write("write restart={}\\n".format("restart_flag=1" in script))
+            sys.stdout.write("dns-edit remote Corefile update succeeded\\n")
+            """
+        ))
+        ssh.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["FAKE_SSH_COREFILE"] = str(remote_core)
+        env["FAKE_SSH_LOG"] = str(log)
+        if fail_read:
+            env["FAKE_SSH_FAIL_READ"] = "1"
+        if fail_write:
+            env["FAKE_SSH_FAIL_WRITE"] = "1"
+        return env, log
+
     def make_independent_zones(self):
         source = self.write("records.db", zone("old.invalid", 2020010101, "stale IN A 192.0.2.1"))
         base = self.write("zones/csindex.db", zone("csindex", 2026072406, "codex-sync-20260724 IN A 192.0.2.246"))
@@ -305,6 +366,110 @@ class DnsEditTest(unittest.TestCase):
         self.assertFalse(child.exists())
         self.assertFalse((zone_dir / "db.sse.example.test").exists())
         self.assertNotIn("sse.example.test", core.read_text())
+
+    def test_addzone_sync_slave_dry_run_only_reads_remote(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
+        old_remote = remote.read_text()
+        env, log = self.fake_ssh_env(remote)
+        proc = self.run_cmd(
+            "addzone", zone_dir, "ssh.example.test", "--corefile", core,
+            "--sync-slave", "--dry-run", env=env,
+        )
+        self.assertIn("Slave 10.200.101.201", proc.stdout)
+        self.assertIn("secondary zone ssh.example.test.", proc.stdout)
+        self.assertEqual(old_remote, remote.read_text())
+        self.assertFalse((zone_dir / "db.ssh.example.test").exists())
+        self.assertIn(" cat -- /etc/coredns/Corefile", log.read_text())
+        self.assertNotIn("write restart=", log.read_text())
+
+    def test_addzone_sync_slave_no_reload_updates_secondary_block(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
+        env, log = self.fake_ssh_env(remote)
+        self.run_cmd(
+            "addzone", zone_dir, "ssh.example.test", "--corefile", core,
+            "--sync-slave", "--no-reload", "--no-backup", env=env,
+        )
+        remote_text = remote.read_text()
+        self.assertEqual(1, remote_text.count("ssh.example.test:53"))
+        self.assertIn("bind 10.200.101.201", remote_text)
+        self.assertIn("transfer from 10.200.101.200", remote_text)
+        self.assertIn("write restart=false", log.read_text().lower())
+
+    def test_addzone_sync_slave_existing_zone_is_not_duplicated(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        remote = self.write(
+            "slave/Corefile",
+            "ssh.example.test:53 {\n secondary {\n  transfer from 10.200.101.200\n }\n}\n",
+        )
+        old_remote = remote.read_text()
+        env, log = self.fake_ssh_env(remote)
+        proc = self.run_cmd(
+            "addzone", zone_dir, "ssh.example.test", "--corefile", core,
+            "--sync-slave", "--no-reload", "--no-backup", env=env,
+        )
+        self.assertIn("跳过重复", proc.stdout)
+        self.assertEqual(old_remote, remote.read_text())
+        self.assertNotIn("write restart=", log.read_text())
+
+    def test_addzone_sync_slave_best_effort_failure_keeps_master_change(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
+        env, _ = self.fake_ssh_env(remote, fail_read=True)
+        proc = self.run_cmd(
+            "addzone", zone_dir, "best.example.test", "--corefile", core,
+            "--sync-slave", "--no-reload", "--no-backup", env=env,
+        )
+        self.assertIn("[WARN]", proc.stdout)
+        self.assertTrue((zone_dir / "db.best.example.test").exists())
+        self.assertIn("best.example.test", core.read_text())
+
+    def test_addzone_require_slave_sync_write_failure_rolls_back_master(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        old_core = core.read_text()
+        remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
+        old_remote = remote.read_text()
+        env, _ = self.fake_ssh_env(remote, fail_write=True)
+        proc = self.run_cmd(
+            "addzone", zone_dir, "strict.example.test", "--corefile", core,
+            "--require-slave-sync", "--no-reload", "--no-backup", env=env,
+            ok=False,
+        )
+        self.assertIn("已恢复 Master", proc.stderr)
+        self.assertEqual(old_core, core.read_text())
+        self.assertEqual(old_remote, remote.read_text())
+        self.assertFalse((zone_dir / "db.strict.example.test").exists())
 
     def test_addzone_recreate_uses_secondary_serial_floor(self):
         zone_dir = self.root / "zones"
@@ -571,6 +736,20 @@ class DnsEditTest(unittest.TestCase):
         self.assertNotIn("api IN A 192.0.2.50", source.read_text())
         runtime = self.root / ".dns-edit-runtime" / "records.sse.csindex.db"
         self.assertNotIn("api IN A 192.0.2.50", runtime.read_text())
+
+    def test_single_source_addzone_sync_slave_updates_secondary_block(self):
+        source, _, _, core = self.enable_single_source()
+        remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
+        env, _ = self.fake_ssh_env(remote)
+        self.run_cmd(
+            "addzone", source, "ssh.csindex", "--corefile", core,
+            "--sync-slave", "--no-reload", "--no-backup", env=env,
+        )
+        remote_text = remote.read_text()
+        self.assertIn("ssh.csindex:53", remote_text)
+        self.assertIn("bind 10.200.101.201", remote_text)
+        self.assertIn("transfer from 10.200.101.200", remote_text)
+        self.assertTrue((self.root / ".dns-edit-runtime" / "records.ssh.csindex.db").exists())
 
     def test_single_source_addzone_and_delzone_update_source_runtime_corefile(self):
         source, _, _, core = self.enable_single_source()

@@ -19,6 +19,7 @@ Legacy interface is retained:
 from __future__ import print_function
 
 import argparse
+import base64
 import datetime
 import difflib
 import fcntl
@@ -651,6 +652,219 @@ def reload_service(corefile_changed=False):
     for pid in pids:
         os.kill(int(pid), signal.SIGUSR1)
     return "已向 coredns 发送 SIGUSR1（无 systemd，无法保证 AXFR NOTIFY）"
+
+
+
+def ssh_destination(user, host):
+    return "{}@{}".format(user, host) if user else host
+
+
+def ssh_base_command(user, host, port, timeout):
+    ssh = shutil.which("ssh")
+    if not ssh:
+        raise EditError("找不到 ssh，无法同步 Slave Corefile")
+    return [
+        ssh,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout={}".format(timeout),
+        "-p", str(port),
+        ssh_destination(user, host),
+    ]
+
+
+def read_remote_corefile(user, host, port, timeout, path):
+    command = ssh_base_command(user, host, port, timeout)
+    command.extend(["cat", "--", path])
+    proc = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
+        raise EditError("SSH 读取 {}:{} 失败：{}".format(host, path, detail or "退出码 {}".format(proc.returncode)))
+    lines = proc.stdout.splitlines(True)
+    if proc.stdout and lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    return lines
+
+
+def top_level_server_zones(lines):
+    """Return server-block zone names without expanding remote imports."""
+    found = []
+    depth = 0
+    for raw in lines:
+        text = clean_line(raw)
+        if not text:
+            continue
+        opens = text.count("{")
+        closes = text.count("}")
+        if depth == 0 and opens:
+            header = text.split("{", 1)[0].strip()
+            try:
+                found.extend(parse_server_header(header))
+            except EditError:
+                pass
+        depth += opens - closes
+        if depth < 0:
+            depth = 0
+    return found
+
+
+def slave_zone_block(zone, slave_ip, master_ip):
+    zone = canonical_zone(zone).rstrip(".")
+    return [
+        "{}:53 {{\n".format(zone),
+        "    errors\n",
+        "    log\n",
+        "    health\n",
+        "    ready\n",
+        "    prometheus :9153\n",
+        "    bind {}\n".format(slave_ip),
+        "    cache 30\n",
+        "    secondary {\n",
+        "        transfer from {}\n".format(master_ip),
+        "    }\n",
+        "    transfer {\n",
+        "        to *\n",
+        "    }\n",
+        "}\n",
+    ]
+
+
+def prepare_slave_sync(args, zone, master_ip, secondary_ips):
+    """Read Slave Corefiles and prepare secondary blocks before local writes."""
+    if not getattr(args, "sync_slave", False):
+        return []
+    targets = []
+    for item in secondary_ips or []:
+        target = usable_ip(item)
+        if target and target != usable_ip(master_ip) and target not in targets:
+            targets.append(target)
+    if not targets:
+        message = "没有可通过 SSH 同步的 Slave transfer IP"
+        if getattr(args, "require_slave_sync", False):
+            raise EditError(message)
+        print("[WARN] {}，继续只修改 Master".format(message))
+        return []
+    plans = []
+    for target in targets:
+        try:
+            old_lines = read_remote_corefile(
+                args.ssh_user, target, args.ssh_port, args.ssh_timeout,
+                args.slave_corefile,
+            )
+            zones = top_level_server_zones(old_lines)
+            if canonical_zone(zone) in zones:
+                print("[INFO] Slave {} 已包含 zone {}，跳过重复 Corefile 配置".format(target, canonical_zone(zone)))
+                plans.append({"host": target, "old": old_lines, "new": None, "already": True})
+                continue
+            if any(clean_line(line).split(None, 1)[0] == "import" for line in old_lines if clean_line(line)):
+                raise EditError("Slave Corefile 含 import，无法安全判断未展开的 zone 配置")
+            new_lines = list(old_lines)
+            if new_lines and new_lines[-1].strip():
+                new_lines.append("\n")
+            new_lines.extend(slave_zone_block(zone, target, master_ip))
+            plans.append({"host": target, "old": old_lines, "new": new_lines, "already": False})
+            print("[PLAN] Slave {} Corefile={} 将增加 secondary zone {}".format(
+                target, args.slave_corefile, canonical_zone(zone)))
+            print(format_diff(
+                "ssh://{}@{}:{}".format(args.ssh_user, target, args.slave_corefile),
+                old_lines, new_lines,
+            ).rstrip())
+        except Exception as exc:
+            if getattr(args, "require_slave_sync", False):
+                raise EditError("准备同步 Slave {} 失败：{}".format(target, exc))
+            print("[WARN] 准备同步 Slave {} 失败：{}；继续只修改 Master".format(target, exc))
+    return plans
+
+
+def apply_remote_corefile(user, host, port, timeout, path, service, lines, backup, restart):
+    """Atomically install a remote Corefile and optionally restart its service."""
+    payload = base64.b64encode("".join(lines).encode("utf-8")).decode("ascii")
+    restart_flag = "1" if restart else "0"
+    backup_flag = "1" if backup else "0"
+    script = """set -eu
+path={path}
+service={service}
+restart_flag={restart_flag}
+backup_flag={backup_flag}
+lock_path="$path.lock"
+exec 9>"$lock_path"
+flock -x 9
+rollback=$(mktemp "${{path}}.dns-edit-rollback.XXXXXX")
+old_present=0
+if [ -f "$path" ]; then
+    cp -p "$path" "$rollback"
+    old_present=1
+fi
+tmp=$(mktemp "${{path}}.dns-edit-tmp.XXXXXX")
+printf '%s' {payload} | base64 -d > "$tmp"
+if [ -f "$path" ]; then
+    chmod --reference="$path" "$tmp" 2>/dev/null || chmod 0644 "$tmp"
+else
+    chmod 0644 "$tmp"
+fi
+if [ "$backup_flag" = 1 ] && [ -f "$path" ]; then
+    cp -p "$path" "$path.bak"
+fi
+mv "$tmp" "$path"
+if [ "$restart_flag" = 1 ]; then
+    if ! systemctl restart "$service"; then
+        if [ "$old_present" = 1 ]; then
+            cp -p "$rollback" "$path"
+            systemctl restart "$service" || true
+        fi
+        rm -f "$rollback"
+        exit 1
+    fi
+fi
+rm -f "$rollback"
+printf '%s\\n' 'dns-edit remote Corefile update succeeded'
+""".format(
+        path=shlex.quote(path),
+        service=shlex.quote(service),
+        restart_flag=restart_flag,
+        backup_flag=backup_flag,
+        payload=shlex.quote(payload),
+    )
+    command = ssh_base_command(user, host, port, timeout) + ["bash", "-s"]
+    proc = subprocess.run(
+        command,
+        input=script,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
+        raise EditError("SSH 写入/重启 Slave {} 失败：{}".format(host, detail or "退出码 {}".format(proc.returncode)))
+    return proc.stdout.strip()
+
+
+def apply_slave_sync(args, plans):
+    if not getattr(args, "sync_slave", False):
+        return
+    for plan in plans:
+        if plan.get("already") or plan.get("new") is None:
+            continue
+        host = plan["host"]
+        try:
+            detail = apply_remote_corefile(
+                args.ssh_user, host, args.ssh_port, args.ssh_timeout,
+                args.slave_corefile, args.slave_service, plan["new"],
+                backup=not args.no_backup,
+                restart=not args.no_reload,
+            )
+            if args.no_reload:
+                print("[OK] Slave {} Corefile 已更新，未 restart Slave CoreDNS（--no-reload）".format(host))
+            else:
+                print("[OK] Slave {} Corefile 已更新并 restart：{}".format(host, detail or "成功"))
+        except Exception as exc:
+            if getattr(args, "require_slave_sync", False):
+                raise EditError(str(exc))
+            print("[WARN] {}；Master 已完成，Slave 请手工同步 Corefile".format(exc))
 
 
 def query_soa(server, zone):
@@ -1580,6 +1794,7 @@ def directory_addzone_main(args, corefile, zone_dir, zone):
     print("[CHECK] {}；新 zone serial={}".format(detail, serial))
     print(format_diff(new_zone_path, [], new_zone_lines).rstrip())
     print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+    slave_plans = prepare_slave_sync(args, zone, primary, secondary)
     if args.dry_run:
         print("[DRY-RUN] 未创建 zone 文件、未修改 Corefile、未 restart CoreDNS")
         return 0
@@ -1592,6 +1807,11 @@ def directory_addzone_main(args, corefile, zone_dir, zone):
     try:
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
+            try:
+                apply_slave_sync(args, slave_plans)
+            except Exception as exc:
+                rollback_transaction(changes)
+                raise EditError("Slave Corefile 同步失败，已恢复 Master 文件：{}".format(exc))
             print("[OK] 新 zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
@@ -1603,6 +1823,7 @@ def directory_addzone_main(args, corefile, zone_dir, zone):
             print("[{}] {}".format("OK" if verified else "ERROR", message))
             if not verified:
                 raise EditError("新 zone 已写入但运行态 SOA 校验失败")
+            apply_slave_sync(args, slave_plans)
         except Exception as exc:
             rollback_transaction(changes)
             try:
@@ -1610,10 +1831,10 @@ def directory_addzone_main(args, corefile, zone_dir, zone):
             except Exception:
                 pass
             raise EditError("新增直接 zone 文件失败，已恢复 Corefile 并删除新文件：{}".format(exc))
-        if entry.get("transfers"):
+        if entry.get("transfers") and not args.sync_slave:
             targets = [item for item in entry["transfers"] if usable_ip(item)]
             if targets:
-                print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置".format(", ".join(targets), zone))
+                print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置；或使用 --sync-slave 自动尝试".format(", ".join(targets), zone))
         return 0
     finally:
         lock.close()
@@ -1739,8 +1960,19 @@ def zone_module_main(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--no-backup", action="store_true")
+    parser.add_argument("--sync-slave", action="store_true", help="addzone 时通过 SSH 尝试同步 Slave Corefile")
+    parser.add_argument("--require-slave-sync", action="store_true", help="要求所有 Slave 同步成功，否则回滚本次 Master addzone")
+    parser.add_argument("--ssh-user", default=os.environ.get("DNS_EDIT_SSH_USER", "root"), help="Slave SSH 用户，默认 root")
+    parser.add_argument("--ssh-port", type=int, default=int(os.environ.get("DNS_EDIT_SSH_PORT", "22")), help="Slave SSH 端口，默认 22")
+    parser.add_argument("--ssh-timeout", type=int, default=int(os.environ.get("DNS_EDIT_SSH_TIMEOUT", "5")), help="SSH 连接超时秒数，默认 5")
+    parser.add_argument("--slave-corefile", default=os.environ.get("DNS_EDIT_SLAVE_COREFILE", "/etc/coredns/Corefile"), help="Slave Corefile 路径")
+    parser.add_argument("--slave-service", default=os.environ.get("DNS_EDIT_SLAVE_SERVICE", "coredns"), help="Slave systemd 服务名")
     parser.add_argument("-y", "--yes", dest="assume_yes", action="store_true", help="跳过删除确认，仅用于明确的自动化场景")
     args = parser.parse_args(argv)
+    if args.require_slave_sync:
+        args.sync_slave = True
+    if args.ssh_port <= 0 or args.ssh_timeout <= 0:
+        raise EditError("SSH 端口和超时必须是正整数")
 
     zone_file = os.path.abspath(os.path.normpath(args.zone_file))
     corefile = os.path.abspath(os.path.normpath(args.corefile))
@@ -1891,6 +2123,7 @@ def zone_module_main(argv):
         print("[CHECK] {}；新 zone serial={}".format(detail, serial))
         print(format_diff(new_zone_path, [], new_zone_lines).rstrip())
         print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+        slave_plans = prepare_slave_sync(args, zone, primary, secondary)
         if args.dry_run:
             print("[DRY-RUN] 未创建 zone 文件、未修改 Corefile、未 restart CoreDNS")
             return 0
@@ -1903,28 +2136,34 @@ def zone_module_main(argv):
             ]
             write_transaction(changes, backup=not args.no_backup)
             if args.no_reload:
+                try:
+                    apply_slave_sync(args, slave_plans)
+                except Exception as exc:
+                    rollback_transaction(changes)
+                    raise EditError("Slave Corefile 同步失败，已恢复 Master 文件：{}".format(exc))
                 print("[OK] 新 zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
                 return 0
             try:
                 print("[OK] {}".format(reload_service(corefile_changed=True)))
+                verify_mapping = dict(entry)
+                verify_mapping["file"] = new_zone_path
+                verify_mapping["zones"] = [zone]
+                verified, message = verify_local(verify_mapping, zone, serial)
+                print("[{}] {}".format("OK" if verified else "ERROR", message))
+                if not verified:
+                    raise EditError("新 zone 已写入但运行态 SOA 校验失败，请检查 CoreDNS 日志")
+                apply_slave_sync(args, slave_plans)
             except Exception as exc:
                 rollback_transaction(changes)
                 try:
                     reload_service(corefile_changed=True)
                 except Exception:
                     pass
-                raise EditError("CoreDNS restart 失败，已恢复 Corefile并删除新文件：{}".format(exc))
-            verify_mapping = dict(entry)
-            verify_mapping["file"] = new_zone_path
-            verify_mapping["zones"] = [zone]
-            verified, message = verify_local(verify_mapping, zone, serial)
-            print("[{}] {}".format("OK" if verified else "ERROR", message))
-            if not verified:
-                raise EditError("新 zone 已写入但运行态 SOA 校验失败，请检查 CoreDNS 日志")
-            if entry.get("transfers"):
+                raise EditError("新增 zone 失败，已恢复 Corefile并删除新文件：{}".format(exc))
+            if entry.get("transfers") and not args.sync_slave:
                 targets = [item for item in entry["transfers"] if usable_ip(item)]
                 if targets:
-                    print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置".format(", ".join(targets), zone))
+                    print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置；或使用 --sync-slave 自动尝试".format(", ".join(targets), zone))
             return 0
         finally:
             for handle in reversed(locks):
@@ -2212,8 +2451,9 @@ def source_zone_module_main(args, corefile, source):
         print("[CHECK] {}；新 zone serial={}".format(detail, serial))
         print(format_diff(source, source_lines, new_source_lines).rstrip())
         print(format_diff(corefile, ctx["direct_lines"], new_core_lines).rstrip())
+        slave_plans = prepare_slave_sync(args, zone, primary, secondary)
         if args.dry_run:
-            print("[DRY-RUN] source、运行文件和 Corefile 均未写入，未 restart CoreDNS")
+            print("[DRY-RUN] source、运行文件、Master/Slave Corefile 均未写入，未 restart CoreDNS")
             return 0
         locks = [lock_for(path) for path in sorted(set([source, corefile]))]
         changes = source_changes(source, source_lines, new_source_lines, runtime_plan)
@@ -2221,6 +2461,11 @@ def source_zone_module_main(args, corefile, source):
         try:
             write_transaction(changes, backup=not args.no_backup)
             if args.no_reload:
+                try:
+                    apply_slave_sync(args, slave_plans)
+                except Exception as exc:
+                    rollback_transaction(changes)
+                    raise EditError("Slave Corefile 同步失败，已恢复 Master source、运行文件和 Corefile：{}".format(exc))
                 print("[OK] source、运行文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
                 return 0
             try:
@@ -2232,6 +2477,7 @@ def source_zone_module_main(args, corefile, source):
                 print("[{}] {}".format("OK" if verified else "ERROR", message))
                 if not verified:
                     raise EditError("新增 zone 后运行态 SOA 校验失败")
+                apply_slave_sync(args, slave_plans)
             except Exception as exc:
                 rollback_transaction(changes)
                 try:
@@ -2239,6 +2485,10 @@ def source_zone_module_main(args, corefile, source):
                 except Exception:
                     pass
                 raise EditError("新增单源 zone 失败，已恢复 source、运行文件和 Corefile：{}".format(exc))
+            if template.get("transfers") and not args.sync_slave:
+                targets = [item for item in template["transfers"] if usable_ip(item)]
+                if targets:
+                    print("[INFO] transfer targets: {}；Slave 还需包含 zone {} 的 secondary 配置；或使用 --sync-slave 自动尝试".format(", ".join(targets), zone))
             return 0
         finally:
             for handle in reversed(locks):
