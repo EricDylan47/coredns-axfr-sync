@@ -264,13 +264,150 @@ class DnsEditTest(unittest.TestCase):
         ztext = newfile.read_text()
         ctext = core.read_text()
         self.assertIn("$ORIGIN sse.csindex.", ztext)
-        self.assertIn("2026072401 ; serial", ztext)
+        self.assertRegex(ztext, r"\d{8}01 ; serial")
         self.assertIn("ns1 IN  A    10.200.101.200", ztext)
         self.assertIn("ns2 IN  A    10.200.101.201", ztext)
         self.assertIn("csindex:53 sse.csindex:53 {", ctext)
         self.assertIn("file {} csindex.".format(zfile), ctext)
         self.assertIn("file {} sse.csindex.".format(newfile), ctext)
         self.assertIn("zone=sse.csindex.", proc.stdout)
+
+    def test_addzone_directory_creates_visible_file_and_record_add_matches_it(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        self.run_cmd(
+            "addzone", zone_dir, "sse.example.test", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        child = zone_dir / "db.sse.example.test"
+        self.assertTrue(child.exists())
+        self.assertIn("$ORIGIN sse.example.test.", child.read_text())
+        self.assertIn("file {} sse.example.test.".format(child), core.read_text())
+        self.assertIn("example.test:53 sse.example.test:53 {", core.read_text())
+
+        self.run_cmd(
+            "add", "api.sse.example.test", "192.0.2.77", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        self.assertIn("api.sse.example.test.\tIN\tA\t192.0.2.77", child.read_text())
+        self.assertNotIn("api.sse.example.test.", base.read_text())
+        self.assertRegex(child.read_text(), r"20260729\d{2}")
+
+        self.run_cmd(
+            "delzone", zone_dir, "sse.example.test", "--corefile", core,
+            "--no-reload", "--no-backup", "--yes",
+        )
+        self.assertFalse(child.exists())
+        self.assertFalse((zone_dir / "db.sse.example.test").exists())
+        self.assertNotIn("sse.example.test", core.read_text())
+
+    def test_addzone_recreate_uses_secondary_serial_floor(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base),
+        )
+        bindir = self.root / "fake-bin"
+        bindir.mkdir()
+        dig = bindir / "dig"
+        dig.write_text(
+            "#!/bin/sh\n"
+            "echo 'sse.example.test. 300 IN SOA ns1.sse.example.test. admin.sse.example.test. 2026072998 3600 1800 604800 300'\n"
+        )
+        dig.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        self.run_cmd(
+            "addzone", zone_dir, "sse.example.test", "--corefile", core,
+            "--no-reload", "--no-backup", env=env,
+        )
+        child = zone_dir / "db.sse.example.test"
+        self.assertIn("2026072999 ; serial", child.read_text())
+
+    def test_direct_list_shows_zone_metadata_and_records(self):
+        base = self.write(
+            "zones/db.example.test",
+            zone("example.test", 2026072901, "www IN A 192.0.2.20\nmail IN MX 10 mail.example.test."),
+        )
+        child = self.write(
+            "zones/db.dev.example.test",
+            zone("dev.example.test", 2026072905, "api IN A 192.0.2.44"),
+        )
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {}\n transfer {{\n  to 10.200.101.201\n }}\n}}\n"
+            "dev.example.test:53 {{\n file {}\n}}\n".format(base, child),
+        )
+        proc = self.run_cmd("list", "--corefile", core)
+        self.assertIn("Mode: direct-zone-files", proc.stdout)
+        self.assertIn("- zone: example.test.", proc.stdout)
+        self.assertIn("file: {}".format(base), proc.stdout)
+        self.assertIn("file_status: ok", proc.stdout)
+        self.assertIn("serial: 2026072901", proc.stdout)
+        self.assertIn("bind: 10.200.101.200", proc.stdout)
+        self.assertIn("transfer_to: 10.200.101.201", proc.stdout)
+        self.assertIn("www IN A 192.0.2.20", proc.stdout)
+        self.assertIn("mail IN MX 10 mail.example.test.", proc.stdout)
+        self.assertIn("api IN A 192.0.2.44", proc.stdout)
+
+        filtered = self.run_cmd("list", "dev.example.test", "--corefile", core)
+        self.assertIn("- zone: dev.example.test.", filtered.stdout)
+        self.assertIn("api IN A 192.0.2.44", filtered.stdout)
+        self.assertNotIn("- zone: example.test.", filtered.stdout)
+
+    def test_enabledirect_migrates_source_runtime_to_visible_zone_files(self):
+        source, base, child, core = self.enable_single_source()
+        zone_dir = self.root / "direct-zones"
+        proc = self.run_cmd(
+            "enabledirect", zone_dir, "--corefile", core, "--dry-run",
+        )
+        self.assertIn("[DRY-RUN]", proc.stdout)
+        self.assertFalse(zone_dir.exists())
+        self.assertIn("dns-edit-source:", core.read_text())
+
+        self.run_cmd(
+            "enabledirect", zone_dir, "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        self.assertFalse((self.root / ".dns-edit-runtime" / "records.csindex.db").exists())
+        self.assertFalse((self.root / ".dns-edit-runtime" / "records.sse.csindex.db").exists())
+        self.assertNotIn("dns-edit-source:", core.read_text())
+        csfile = zone_dir / "db.csindex"
+        ssefile = zone_dir / "db.sse.csindex"
+        self.assertTrue(csfile.exists())
+        self.assertTrue(ssefile.exists())
+        self.assertIn("$ORIGIN csindex.", csfile.read_text())
+        self.assertIn("$ORIGIN sse.csindex.", ssefile.read_text())
+        self.assertIn("file {} csindex.".format(csfile), core.read_text())
+        self.assertIn("file {} sse.csindex.".format(ssefile), core.read_text())
+        self.assertTrue(source.exists())
+        self.assertTrue(base.exists())
+        self.assertTrue(child.exists())
+
+        self.run_cmd(
+            "add", "api.sse.csindex", "192.0.2.88", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        self.assertIn("api.sse.csindex.\tIN\tA\t192.0.2.88", ssefile.read_text())
+        self.assertNotIn("api.sse.csindex.", csfile.read_text())
+
+    def test_addzone_directory_rejects_source_mode_until_migrated(self):
+        source, _, _, core = self.enable_single_source()
+        zone_dir = self.root / "direct-zones"
+        zone_dir.mkdir()
+        proc = self.run_cmd(
+            "addzone", zone_dir, "new.csindex",
+            "--corefile", core, ok=False,
+        )
+        self.assertIn("enabledirect", proc.stderr)
+        self.assertTrue(source.exists())
 
     def test_addzone_dry_run_and_duplicate_are_safe(self):
         zfile = self.write("zones/records.db", zone("csindex", 2026072401))
@@ -409,8 +546,13 @@ class DnsEditTest(unittest.TestCase):
     def test_single_source_list_shows_source_and_runtime(self):
         source, _, _, core = self.enable_single_source()
         proc = self.run_cmd("list", "--corefile", core)
+        self.assertIn("Mode: source-runtime", proc.stdout)
         self.assertIn("Source: {}".format(source), proc.stdout)
-        self.assertIn("source block; runtime=", proc.stdout)
+        self.assertIn("source: {}".format(source), proc.stdout)
+        self.assertIn("runtime:", proc.stdout)
+        self.assertIn("runtime_status: ok", proc.stdout)
+        self.assertIn("serial: 2026072405", proc.stdout)
+        self.assertIn("api IN A 192.0.2.50", proc.stdout)
         self.assertIn("records.sse.csindex.db", proc.stdout)
 
     def test_single_source_delete_keeps_high_risk_confirmation(self):
