@@ -5,7 +5,9 @@ New interface:
   dns-edit add <fqdn> <ip>
   dns-edit add "<fqdn> <ip>"
   dns-edit del <fqdn> [ip]
-  dns-edit list [zone]
+  dns-edit list [zone-or-fqdn]
+  dns-edit setcorefile [path]
+  dns-edit setlog [path]
   dns-edit addzone <zone-dir> <zone>
   dns-edit delzone <zone-dir> <zone>
   dns-edit enabledirect <zone-dir>
@@ -25,8 +27,10 @@ import difflib
 import fcntl
 import glob
 import ipaddress
+import json
 import os
 import signal
+import socket
 import stat
 import re
 import shlex
@@ -41,8 +45,105 @@ class EditError(Exception):
     pass
 
 
+DEFAULT_COREFILE = "/etc/coredns/Corefile"
+DEFAULT_CONFIG_FILE = "/etc/dns-edit.conf"
+DEFAULT_AUDIT_LOG = "/var/log/dns-edit-audit.log"
+
+
 def eprint(message):
     print("[ERROR] {}".format(message), file=sys.stderr)
+
+
+def config_file_path():
+    return os.path.abspath(os.path.normpath(
+        os.environ.get("DNS_EDIT_CONFIG", DEFAULT_CONFIG_FILE)
+    ))
+
+
+def read_config():
+    """Read the shared dns-edit configuration file.
+
+    Missing keys intentionally fall back to built-in defaults so ``setlog``
+    and ``setcorefile`` can be used independently on a fresh installation.
+    """
+    path = config_file_path()
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise EditError("无法读取 dns-edit 配置文件 {}: {}".format(path, exc))
+    if not isinstance(data, dict):
+        raise EditError("dns-edit 配置文件必须是 JSON 对象：{}".format(path))
+    return data
+
+
+def configured_path(key, default, environment, label):
+    from_env = os.environ.get(environment)
+    if from_env:
+        return os.path.abspath(os.path.normpath(from_env))
+    value = read_config().get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str) or not value.strip():
+        raise EditError("dns-edit 配置文件缺少有效的 {}：{}".format(label, config_file_path()))
+    return os.path.abspath(os.path.normpath(value))
+
+
+def default_corefile():
+    """Resolve the Corefile used when --corefile is not supplied."""
+    return configured_path("corefile", DEFAULT_COREFILE, "COREDNS_COREFILE", "corefile")
+
+
+def resolve_corefile(value=None):
+    """Resolve Corefile path while keeping an explicit CLI value highest priority."""
+    selected = value if value else default_corefile()
+    return os.path.abspath(os.path.normpath(selected))
+
+
+def audit_log_path():
+    """Resolve audit path: environment, persisted configuration, then default."""
+    return configured_path("audit_log", DEFAULT_AUDIT_LOG, "DNS_EDIT_AUDIT_LOG", "audit_log")
+
+
+def audit_preflight():
+    """Refuse a real mutation before it starts if audit logging is unavailable."""
+    path = audit_log_path()
+    parent = os.path.dirname(path) or "."
+    if not os.path.isdir(parent):
+        raise EditError("审计日志目录不存在：{}".format(parent))
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+    except OSError as exc:
+        raise EditError("审计日志不可写，已拒绝执行变更 {}: {}".format(path, exc))
+    return path
+
+
+def append_audit_event(event):
+    path = audit_log_path()
+    payload = {
+        "time": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+        "host": socket.gethostname(),
+        "operator": os.environ.get("SUDO_USER") or os.environ.get("USER") or str(os.geteuid()),
+        "status": "success",
+    }
+    payload.update(event)
+    line = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError as exc:
+        eprint("[WARN] 操作已完成，但审计日志写入失败 {}: {}".format(path, exc))
+        return False
+    print("[AUDIT] {}".format(path))
+    return True
 
 
 def clean_line(line):
@@ -85,6 +186,18 @@ def canonical_name(name):
     if not name.endswith("."):
         name += "."
     return name.lower()
+
+
+def presentation_name(name):
+    """Validate an FQDN while preserving the operator-supplied letter case."""
+    name = name.strip()
+    if not name:
+        raise EditError("域名不能为空")
+    if name == "@":
+        return "@"
+    if not name.endswith("."):
+        name += "."
+    return name
 
 
 def canonical_zone(name):
@@ -454,7 +567,7 @@ def parse_ip(value):
 
 
 def parse_fqdn(value):
-    fqdn = canonical_name(value)
+    fqdn = presentation_name(value)
     if fqdn == "@" or not label_valid(fqdn):
         raise EditError("必须提供合法的完整域名 FQDN：{}".format(value))
     return fqdn
@@ -486,6 +599,77 @@ def parse_new_record(values, action):
     return fqdn, None, None
 
 
+def cli_positionals(items, options_with_values):
+    """Return positional CLI tokens without trying to replace argparse."""
+    result = []
+    index = 0
+    while index < len(items):
+        token = items[index]
+        if token == "--":
+            result.extend(items[index + 1:])
+            break
+        if token in options_with_values:
+            index += 2
+            continue
+        if any(token.startswith(option + "=") for option in options_with_values):
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        result.append(token)
+        index += 1
+    return result
+
+
+def cli_option_value(items, option, default=None):
+    for index, token in enumerate(items):
+        if token == option and index + 1 < len(items):
+            return items[index + 1]
+        if token.startswith(option + "="):
+            return token.split("=", 1)[1]
+    return default
+
+
+def audit_event_for_argv(argv):
+    """Describe one successful mutating command for the JSON-lines audit log."""
+    if not argv or "--dry-run" in argv:
+        return None
+    action = argv[0]
+    if action in ("add", "del"):
+        values = cli_positionals(argv[1:], {"--corefile"})
+        fqdn, rrtype, value = parse_new_record(values, action)
+        return {
+            "action": "ADD_RECORD" if action == "add" else "DELETE_RECORD",
+            "fqdn": fqdn,
+            "rrtype": rrtype or "A/AAAA",
+            "value": value or "*",
+            "corefile": resolve_corefile(cli_option_value(argv, "--corefile")),
+        }
+    if action in ("addzone", "delzone"):
+        value_options = {
+            "--template-zone", "--corefile", "--primary-ip", "--secondary-ip",
+            "--ttl", "--ssh-user", "--ssh-port", "--ssh-timeout",
+            "--slave-corefile", "--slave-service",
+        }
+        values = cli_positionals(argv[1:], value_options)
+        if len(values) >= 2:
+            return {
+                "action": "ADD_ZONE" if action == "addzone" else "DELETE_ZONE",
+                "zone": canonical_zone(values[1]),
+                "zone_target": os.path.abspath(os.path.normpath(values[0])),
+                "corefile": resolve_corefile(cli_option_value(argv, "--corefile")),
+            }
+        return None
+    if len(argv) >= 3 and argv[1] in ("add", "del"):
+        return {
+            "action": "LEGACY_ADD_RECORD" if argv[1] == "add" else "LEGACY_DELETE_RECORD",
+            "zone_file": os.path.abspath(os.path.normpath(argv[0])),
+            "record": argv[2],
+        }
+    return None
+
+
 def line_record_key(line, zone):
     text = clean_line(line)
     if not text or text.startswith("$"):
@@ -514,11 +698,12 @@ def line_record_key(line, zone):
 
 def find_matching_lines(lines, block, fqdn, rrtype, ip_value):
     found = []
+    wanted = canonical_name(fqdn)
     for index in range(block["start"], block["end"]):
         key = line_record_key(lines[index], block["zone"])
         if not key:
             continue
-        if key[0] != fqdn:
+        if key[0] != wanted:
             continue
         if rrtype is not None and key[1] != rrtype:
             continue
@@ -931,6 +1116,48 @@ def records_for_block(lines, block):
     return records
 
 
+def address_records_for_block(lines, block):
+    """Return normalized A/AAAA records without SOA/NS infrastructure data."""
+    records = []
+    zone = canonical_zone(block["zone"])
+    for start, _, text in logical_records(lines):
+        if start < block["start"] or start >= block["end"]:
+            continue
+        tokens = record_tokens(text)
+        if not tokens or tokens[0].startswith("$"):
+            continue
+        upper = [item.upper() for item in tokens]
+        rrindex = -1
+        rrtype = None
+        for candidate in ("A", "AAAA"):
+            if candidate in upper:
+                rrindex = upper.index(candidate)
+                rrtype = candidate
+                break
+        if rrindex < 1 or rrindex + 1 >= len(tokens):
+            continue
+        try:
+            value = str(ipaddress.ip_address(tokens[rrindex + 1]))
+        except ValueError:
+            continue
+        owner = tokens[0]
+        if owner == "@":
+            fqdn = zone
+        elif owner.endswith("."):
+            fqdn = owner
+        elif zone == ".":
+            fqdn = owner + "."
+        else:
+            fqdn = "{}.{}".format(owner, zone)
+        records.append({
+            "fqdn": fqdn,
+            "canonical_fqdn": canonical_name(fqdn),
+            "rrtype": rrtype,
+            "value": value,
+        })
+    return records
+
+
 def inspect_zone_file(path, zone):
     """Inspect one zone in a file without making list fail on a broken mapping."""
     if not os.path.exists(path):
@@ -1006,6 +1233,57 @@ def print_mappings(corefile, mappings, zone_filter=None):
             shown += 1
     if zone_filter and not shown:
         raise EditError("Corefile 中没有找到 zone {}".format(zone_filter))
+
+
+def print_address_records(mappings, source=None, name_filter=None):
+    """Print only A/AAAA records; a loaded zone filter shows the whole zone."""
+    wanted = canonical_name(name_filter) if name_filter else None
+    loaded_zones = {
+        canonical_zone(zone)
+        for mapping in mappings
+        for zone in mapping.get("zones") or []
+    }
+    zone_filter = wanted if wanted in loaded_zones else None
+    found = []
+    seen = set()
+    for mapping in mappings:
+        for zone in mapping["zones"]:
+            zone = canonical_zone(zone)
+            if zone_filter and zone != zone_filter:
+                continue
+            path = source or mapping["file"]
+            inspection = inspect_zone_file(path, zone)
+            if inspection["status"] != "ok":
+                raise EditError("无法读取 zone {} 的记录：{}".format(
+                    zone, inspection.get("error") or inspection["status"]
+                ))
+            lines = read_lines(path)
+            blocks = find_zone_blocks(lines)
+            matches = [item for item in blocks if canonical_zone(item["zone"]) == zone]
+            if len(matches) == 1:
+                block = matches[0]
+            elif len(blocks) == 1 and canonical_zone(blocks[0]["zone"]) == ".":
+                # Corefile supplies the origin for an @ SOA file without $ORIGIN.
+                block = dict(blocks[0])
+                block["zone"] = zone
+            else:
+                raise EditError("无法唯一定位 zone {} 的记录".format(zone))
+            for record in address_records_for_block(lines, block):
+                if wanted and not zone_filter and record["canonical_fqdn"] != wanted:
+                    continue
+                key = (record["canonical_fqdn"], record["rrtype"], record["value"])
+                if key in seen:
+                    continue
+                seen.add(key)
+                found.append(record)
+    found.sort(key=lambda item: (item["canonical_fqdn"], item["rrtype"], item["value"]))
+    for record in found:
+        print("{} IN {} {}".format(record["fqdn"], record["rrtype"], record["value"]))
+    if not found:
+        if name_filter:
+            print("[INFO] 未找到 {} 对应的 A/AAAA 记录".format(name_filter))
+        else:
+            print("[INFO] 未找到 A/AAAA 记录")
 
 
 def lock_for(path):
@@ -1845,12 +2123,12 @@ def enabledirect_main(argv):
     parser = argparse.ArgumentParser(description="将单源 runtime 模式迁移为可见的每 zone 独立文件")
     parser.add_argument("action", choices=("enabledirect",))
     parser.add_argument("zone_dir", help="迁移后保存独立 zone 文件的目录")
-    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--corefile")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--no-backup", action="store_true")
     args = parser.parse_args(argv)
-    corefile = os.path.abspath(os.path.normpath(args.corefile))
+    corefile = resolve_corefile(args.corefile)
     zone_dir = os.path.abspath(os.path.normpath(args.zone_dir))
     if not os.path.isfile(corefile):
         raise EditError("Corefile 不存在：{}".format(corefile))
@@ -1953,7 +2231,7 @@ def zone_module_main(argv):
     parser.add_argument("zone_file", help="已加载的模板文件，或 addzone/delzone 使用的目标 zone 目录")
     parser.add_argument("zone", nargs="?", help="完整 zone 名，例如 sse.csindex；splitzone 不需要")
     parser.add_argument("--template-zone", help="目录 addzone 时指定要继承 bind/transfer 的现有 zone")
-    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--corefile")
     parser.add_argument("--primary-ip", help="新 zone 的 ns1 地址；默认从 Corefile bind 推导")
     parser.add_argument("--secondary-ip", action="append", default=[], help="新 zone 的 ns2/ns3 地址，可重复")
     parser.add_argument("--ttl", type=int, default=3600)
@@ -1975,7 +2253,7 @@ def zone_module_main(argv):
         raise EditError("SSH 端口和超时必须是正整数")
 
     zone_file = os.path.abspath(os.path.normpath(args.zone_file))
-    corefile = os.path.abspath(os.path.normpath(args.corefile))
+    corefile = resolve_corefile(args.corefile)
     if args.action == "splitzone":
         if args.zone:
             raise EditError("splitzone 用法：dns-edit splitzone <共享-zone-file>")
@@ -1983,7 +2261,7 @@ def zone_module_main(argv):
     else:
         if not args.zone:
             raise EditError("{} 缺少完整 zone 名".format(args.action))
-        zone = parse_fqdn(args.zone)
+        zone = canonical_zone(parse_fqdn(args.zone))
     if args.ttl <= 0:
         raise EditError("TTL 必须是正整数")
     if not os.path.isfile(corefile):
@@ -2242,12 +2520,12 @@ def enablesource_main(argv):
     parser = argparse.ArgumentParser(description="将多个独立运行 zone 合并为一个运维源文件")
     parser.add_argument("action", choices=("enablesource",))
     parser.add_argument("source_file")
-    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--corefile")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--no-backup", action="store_true")
     args = parser.parse_args(argv)
-    corefile = os.path.abspath(os.path.normpath(args.corefile))
+    corefile = resolve_corefile(args.corefile)
     source = os.path.abspath(os.path.normpath(args.source_file))
     if not os.path.isfile(corefile):
         raise EditError("Corefile 不存在：{}".format(corefile))
@@ -2556,16 +2834,82 @@ def print_source_mappings(corefile, mappings, source, zone_filter=None):
         raise EditError("源文件中没有找到 zone {}".format(zone_filter))
 
 
+def write_config_value(key, value):
+    """Atomically update one setting without discarding other settings."""
+    config_path = config_file_path()
+    parent = os.path.dirname(config_path) or "."
+    if not os.path.isdir(parent):
+        raise EditError("dns-edit 配置目录不存在：{}".format(parent))
+    data = read_config()
+    data[key] = value
+    existed = os.path.exists(config_path)
+    new_lines = [json.dumps(data, ensure_ascii=False, sort_keys=True) + "\n"]
+    atomic_write(config_path, new_lines, backup=existed)
+    return config_path
+
+
+def setcorefile_main(argv):
+    parser = argparse.ArgumentParser(description="设置 dns-edit 默认 Corefile 路径")
+    parser.add_argument("path", nargs="?", help="Corefile 完整路径；不提供时显示当前默认值")
+    args = parser.parse_args(argv)
+    config_path = config_file_path()
+    if not args.path:
+        print("Corefile: {}".format(default_corefile()))
+        print("Config: {}".format(config_path))
+        return 0
+    target = os.path.abspath(os.path.normpath(args.path))
+    if not os.path.isfile(target):
+        raise EditError("Corefile 不存在：{}".format(target))
+    # Refuse to persist a path that cannot be parsed by the current script.
+    discover_corefile(target)
+    config_path = write_config_value("corefile", target)
+    print("[OK] 默认 Corefile 已设置为：{}".format(target))
+    print("[INFO] 配置文件：{}".format(config_path))
+    print("[INFO] 单次命令仍可使用 --corefile PATH 临时覆盖")
+    return 0
+
+
+def setlog_main(argv):
+    parser = argparse.ArgumentParser(description="设置 dns-edit 审计日志路径")
+    parser.add_argument("path", nargs="?", help="审计日志完整路径；不提供时显示当前值")
+    args = parser.parse_args(argv)
+    config_path = config_file_path()
+    if not args.path:
+        print("Audit log: {}".format(audit_log_path()))
+        print("Config: {}".format(config_path))
+        return 0
+
+    target = os.path.abspath(os.path.normpath(args.path))
+    if os.path.isdir(target):
+        raise EditError("审计日志路径不能是目录：{}".format(target))
+    parent = os.path.dirname(target) or "."
+    if not os.path.isdir(parent):
+        raise EditError("审计日志目录不存在：{}".format(parent))
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        os.close(fd)
+    except OSError as exc:
+        raise EditError("审计日志不可写 {}: {}".format(target, exc))
+
+    config_path = write_config_value("audit_log", target)
+    print("[OK] 审计日志已设置为：{}".format(target))
+    print("[INFO] 配置文件：{}".format(config_path))
+    print("[INFO] 单次运行仍可使用 DNS_EDIT_AUDIT_LOG 临时覆盖")
+    return 0
+
+
 def modern_main(argv):
     parser = argparse.ArgumentParser(description="CoreDNS Corefile-aware DNS zone editor")
     parser.add_argument("action", choices=("add", "del", "list"))
     parser.add_argument("values", nargs="*")
-    parser.add_argument("--corefile", default=os.environ.get("COREDNS_COREFILE", "/etc/coredns/Corefile"))
+    parser.add_argument("--corefile")
+    parser.add_argument("--details", action="store_true", help="list 时显示旧版 zone/SOA/serial/Corefile 详情")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--no-backup", action="store_true")
     parser.add_argument("-y", "--yes", dest="assume_yes", action="store_true", help="跳过删除确认，仅用于明确的自动化场景")
     args = parser.parse_args(argv)
+    args.corefile = resolve_corefile(args.corefile)
 
     if not os.path.isfile(args.corefile):
         raise EditError("Corefile 不存在：{}".format(args.corefile))
@@ -2573,12 +2917,16 @@ def modern_main(argv):
     source_ctx = source_mode_context(args.corefile, mappings) if find_source_marker(args.corefile) else None
     if args.action == "list":
         if len(args.values) > 1:
-            raise EditError("list 用法：dns-edit list [zone]")
-        zone_filter = canonical_zone(args.values[0]) if args.values else None
-        if source_ctx:
-            print_source_mappings(args.corefile, mappings, source_ctx["source"], zone_filter)
+            raise EditError("list 用法：dns-edit list [zone-or-fqdn] [--details]")
+        name_filter = args.values[0] if args.values else None
+        if args.details:
+            zone_filter = canonical_zone(name_filter) if name_filter else None
+            if source_ctx:
+                print_source_mappings(args.corefile, mappings, source_ctx["source"], zone_filter)
+            else:
+                print_mappings(args.corefile, mappings, zone_filter)
         else:
-            print_mappings(args.corefile, mappings, zone_filter)
+            print_address_records(mappings, source_ctx["source"] if source_ctx else None, name_filter)
         return 0
     if not args.values:
         raise EditError("缺少域名/IP 参数")
@@ -2649,9 +2997,14 @@ def modern_main(argv):
 def main(argv):
     if not argv:
         raise EditError(
-            "用法：dns-edit list [zone]；dns-edit add <FQDN> <IP>；"
+            "用法：dns-edit list [zone-or-fqdn]；dns-edit add <FQDN> <IP>；"
+            "dns-edit setcorefile [PATH]；dns-edit setlog [PATH]；"
             "dns-edit addzone <zone-dir> <zone>；dns-edit enabledirect <zone-dir>"
         )
+    if argv[0] == "setcorefile":
+        return setcorefile_main(argv[1:])
+    if argv[0] == "setlog":
+        return setlog_main(argv[1:])
     if argv[0] in ("add", "del", "list"):
         return modern_main(argv)
     if argv[0] == "enablesource":
@@ -2665,7 +3018,14 @@ def main(argv):
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        command_argv = sys.argv[1:]
+        audit_event = audit_event_for_argv(command_argv)
+        if audit_event is not None:
+            audit_preflight()
+        result = main(command_argv)
+        if result == 0 and audit_event is not None:
+            append_audit_event(audit_event)
+        sys.exit(result)
     except EditError as exc:
         eprint(str(exc))
         sys.exit(2)

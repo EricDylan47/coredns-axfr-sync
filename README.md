@@ -15,6 +15,7 @@
 - [02-记录管理使用文档.md](02-记录管理使用文档.md) —— 日常记录、zone 模块和 `dns-edit list`
 - [03-测试记录.md](03-测试记录.md) —— 实测日志、关键时间线、问题复盘
 - [04-dns-edit脚本.md](04-dns-edit脚本.md) —— `dns-edit` 命令和实现边界
+- [05-安全组开通方案.md](05-安全组开通方案.md) —— 云上业务区、主备节点、运维和监控端口开通清单
 - [CoreDNS-DNS条目维护操作手册-Ver1.0.docx](CoreDNS-DNS条目维护操作手册-Ver1.0.docx) —— 按正式模板编写的 DNS 条目维护手册
 - [CoreDNS主备同步系统安装部署手册-精简版.doc](CoreDNS主备同步系统安装部署手册-精简版.doc) —— 精简版安装部署手册
 
@@ -41,22 +42,31 @@ Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block�
 
 ## `dns-edit` 快速使用
 
-`dns-edit` 是 Python 3 单文件脚本，安装在 Master，默认读取 `/etc/coredns/Corefile`。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入并 restart CoreDNS。
+`dns-edit` 是 Python 3 单文件脚本，安装在 Master。默认 Corefile 为 `/etc/coredns/Corefile`，可通过 `dns-edit setcorefile PATH` 持久修改；默认审计日志为 `/var/log/dns-edit-audit.log`，可通过 `dns-edit setlog PATH` 持久修改。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入、restart CoreDNS，并把成功的增删操作写入审计日志。
 
 ```bash
 # 安装到 Master
 scp dns-edit root@10.200.101.200:/tmp/dns-edit
 ssh root@10.200.101.200 'install -o root -g root -m 0755 /tmp/dns-edit /usr/local/bin/dns-edit && rm -f /tmp/dns-edit'
 
-# 列出 zone、文件、serial、主从映射和所有 zone 条目
+# 默认只列出所有已配置的 A/AAAA 记录，不显示 SOA/NS/serial 等元数据
 dns-edit list
-# 只查看一个 zone
+# 精确查看一个 FQDN；也可给 zone 名查看该 zone 下全部 A/AAAA
+dns-edit list api.sse.example.lab
 dns-edit list sse.example.lab
-# 指定 Corefile
+# 需要排障时显式查看旧版完整详情
+dns-edit list --details
+# 持久修改默认 Corefile；不带路径时查看当前值
+dns-edit setcorefile /opt/coredns/Corefile
+dns-edit setcorefile
+# 单次命令仍可临时覆盖
 dns-edit list --corefile /opt/coredns/Corefile
+# 持久修改审计日志路径；不带路径时查看当前值
+dns-edit setlog /data/log/coredns/dns-edit-audit.log
+dns-edit setlog
 
-# 日常添加：自动匹配最长 zone 后缀
-dns-edit add newapp.example.lab 10.200.101.100
+# 日常添加：自动匹配最长 zone 后缀；写入时保留输入域名大小写
+dns-edit add newApp.example.lab 10.200.101.100
 dns-edit add api.sse.example.lab 192.0.2.20 --dry-run
 
 # 删除是高危操作，先 dry-run；正式执行需要终端确认
@@ -80,17 +90,37 @@ ssh -t root@10.200.101.200 dns-edit delzone /etc/coredns/zones sse.example.lab
 
 ### `dns-edit list` 输出内容
 
-直接文件模式会显示：
+默认输出只包含配置文件中的 A/AAAA 记录：
 
-- Corefile 路径和工作模式；
-- zone 及实际文件路径；
-- 文件状态；
-- SOA serial；
-- `bind` 地址和 `transfer { to ... }` 目标；
-- zone 文件内的所有逻辑 DNS 条目，包括 SOA、NS、A/AAAA、MX、CNAME、TXT 等脚本可识别的文本记录；
-- 使用 `dns-edit list <zone>` 可以只查看一个 zone。
+```text
+api.sse.example.lab. IN A 192.0.2.20
+v6.example.lab. IN AAAA 2001:db8::100
+```
 
-`list` 是配置/文件检查命令，不会主动查询 Master/Slave，也不会报告 AXFR 当前是否已完成。主从实时状态仍使用 `dig` 和 `journalctl -u coredns` 检查。
+- `dns-edit list`：列出全部已加载 zone 的 A/AAAA；
+- `dns-edit list <FQDN>`：仅显示该完整域名的 A/AAAA，匹配不区分大小写；
+- `dns-edit list <zone>`：显示该 zone 下的全部 A/AAAA；
+- `dns-edit list --details`：排障时显示 Corefile、文件、SOA、serial、bind、transfer 和全部逻辑记录。
+
+`list` 不会主动查询 Master/Slave，也不会报告 AXFR 当前是否已完成。主从实时状态仍使用 `dig` 和 `journalctl -u coredns` 检查。
+
+### 默认 Corefile 和审计日志
+
+```bash
+# 写入 /etc/dns-edit.conf，供后续未带 --corefile 的命令使用
+dns-edit setcorefile /opt/coredns/Corefile
+# 查看当前默认值和配置文件位置
+dns-edit setcorefile
+# 设置审计日志路径；父目录必须已存在
+mkdir -p /data/log/coredns
+dns-edit setlog /data/log/coredns/dns-edit-audit.log
+# 查看当前日志路径和配置文件位置
+dns-edit setlog
+# 查看增删审计日志
+tail -f /data/log/coredns/dns-edit-audit.log
+```
+
+Corefile 路径优先级为：命令行 `--corefile`、环境变量 `COREDNS_COREFILE`、`/etc/dns-edit.conf`、内置默认 `/etc/coredns/Corefile`。审计日志路径优先级为：环境变量 `DNS_EDIT_AUDIT_LOG`、`dns-edit setlog` 保存到 `/etc/dns-edit.conf` 的路径、内置默认 `/var/log/dns-edit-audit.log`。`setcorefile` 与 `setlog` 更新同一个 JSON 配置文件时会保留对方字段。审计日志采用一行一个 JSON，记录时间、主机、操作人、操作类型、FQDN/zone、记录类型和值及 Corefile；`--dry-run` 不记成功审计。日志不可写时，脚本会在修改 DNS 文件前拒绝执行。
 
 ### 从旧 source/runtime 迁移到直接文件模式
 
@@ -149,4 +179,4 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```
 
-当前自动化测试共 **36 项**，覆盖普通记录增删、最长 zone 后缀匹配、`addzone`/`delzone`、`enabledirect` 迁移、`dns-edit list`、旧 source/runtime 兼容、高危操作确认、事务回滚，以及 Slave SSH 同步的 dry-run、best-effort 和 strict 回滚路径。
+当前自动化测试共 **42 项**，覆盖普通记录增删、域名显示大小写保留与大小写不敏感匹配、持久 Corefile 配置、JSON 审计日志、精简/详细 `list`、最长 zone 后缀匹配、`addzone`/`delzone`、`enabledirect` 迁移、`dns-edit list`、旧 source/runtime 兼容、高危操作确认、事务回滚，以及 Slave SSH 同步的 dry-run、best-effort 和 strict 回滚路径。

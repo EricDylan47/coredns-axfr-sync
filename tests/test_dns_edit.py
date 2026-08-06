@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
+import datetime
 import errno
+import json
 import os
 import pty
 import pathlib
@@ -40,13 +42,19 @@ class DnsEditTest(unittest.TestCase):
         path.write_text(content)
         return path
 
+    def command_env(self, env=None):
+        command_env = os.environ.copy() if env is None else env.copy()
+        command_env.setdefault("DNS_EDIT_AUDIT_LOG", str(self.root / "dns-edit-audit.log"))
+        command_env.setdefault("DNS_EDIT_CONFIG", str(self.root / "dns-edit.conf"))
+        return command_env
+
     def run_cmd(self, *args, ok=True, env=None, input_data=None):
         proc = subprocess.run(
             [str(SCRIPT)] + [str(item) for item in args],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             universal_newlines=True,
-            env=env,
+            env=self.command_env(env),
             input=input_data,
         )
         if ok and proc.returncode != 0:
@@ -63,7 +71,7 @@ class DnsEditTest(unittest.TestCase):
             stdin=slave,
             stdout=slave,
             stderr=slave,
-            env=env,
+            env=self.command_env(env),
             close_fds=True,
         )
         os.close(slave)
@@ -177,6 +185,177 @@ class DnsEditTest(unittest.TestCase):
         proc = self.run_cmd("add", "app.example.test", "192.0.2.21", "--corefile", core, "--no-reload", ok=False)
         self.assertIn("记录已存在", proc.stderr)
         self.assertIn("2026072302", zfile.read_text())
+
+    def test_add_preserves_fqdn_case_but_matches_case_insensitively(self):
+        zfile = self.write("zones/csindex.zone", zone("csindex", 2026080601))
+        core = self.write("Corefile", "csindex:53 {{\n file {}\n}}\n".format(zfile))
+
+        self.run_cmd(
+            "add", "abcdE.csindex", "10.10.10.10",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.assertIn("abcdE.csindex.\tIN\tA\t10.10.10.10", zfile.read_text())
+
+        duplicate = self.run_cmd(
+            "add", "abcde.csindex", "10.10.10.10",
+            "--corefile", core, "--no-reload", ok=False,
+        )
+        self.assertIn("记录已存在", duplicate.stderr)
+
+        self.run_cmd(
+            "del", "ABCDE.csindex", "10.10.10.10",
+            "--corefile", core, "--no-reload", "--no-backup", "--yes",
+        )
+        self.assertNotIn("abcdE.csindex.", zfile.read_text())
+
+    def test_setcorefile_persists_default_path(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026080602))
+        core = self.write("custom/Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+
+        configured = self.run_cmd("setcorefile", core)
+        self.assertIn(str(core), configured.stdout)
+        config = json.loads((self.root / "dns-edit.conf").read_text())
+        self.assertEqual(str(core), config["corefile"])
+
+        self.run_cmd(
+            "add", "app.example.test", "192.0.2.20",
+            "--no-reload", "--no-backup",
+        )
+        self.assertIn("app.example.test.\tIN\tA\t192.0.2.20", zfile.read_text())
+        shown = self.run_cmd("setcorefile")
+        self.assertIn("Corefile: {}".format(core), shown.stdout)
+
+    def test_setlog_persists_path_and_preserves_corefile(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026080602))
+        core = self.write("custom/Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        audit = self.root / "audit" / "dns-operations.jsonl"
+        audit.parent.mkdir()
+
+        self.run_cmd("setcorefile", core)
+        configured = self.run_cmd("setlog", audit)
+        self.assertIn(str(audit), configured.stdout)
+        config = json.loads((self.root / "dns-edit.conf").read_text())
+        self.assertEqual(str(core), config["corefile"])
+        self.assertEqual(str(audit), config["audit_log"])
+        self.assertTrue(audit.exists())
+        self.assertEqual(0o600, audit.stat().st_mode & 0o777)
+
+        env = os.environ.copy()
+        env["DNS_EDIT_AUDIT_LOG"] = ""
+        self.run_cmd(
+            "add", "ConfiguredLog.example.test", "192.0.2.31",
+            "--no-reload", "--no-backup", env=env,
+        )
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        self.assertEqual("ADD_RECORD", events[-1]["action"])
+        self.assertEqual("ConfiguredLog.example.test.", events[-1]["fqdn"])
+
+        shown = self.run_cmd("setlog", env=env)
+        self.assertIn("Audit log: {}".format(audit), shown.stdout)
+
+    def test_setlog_can_be_configured_before_setcorefile(self):
+        audit = self.root / "standalone-audit.log"
+        self.run_cmd("setlog", audit)
+        config = json.loads((self.root / "dns-edit.conf").read_text())
+        self.assertNotIn("corefile", config)
+        self.assertEqual(str(audit), config["audit_log"])
+
+        env = os.environ.copy()
+        env["DNS_EDIT_AUDIT_LOG"] = ""
+        shown = self.run_cmd("setcorefile", env=env)
+        self.assertIn("Corefile: /etc/coredns/Corefile", shown.stdout)
+
+    def test_setcorefile_preserves_configured_audit_log(self):
+        audit = self.root / "preserved-audit.log"
+        self.run_cmd("setlog", audit)
+        zfile = self.write("zones/example.zone", zone("example.test", 2026080602))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        self.run_cmd("setcorefile", core)
+
+        config = json.loads((self.root / "dns-edit.conf").read_text())
+        self.assertEqual(str(core), config["corefile"])
+        self.assertEqual(str(audit), config["audit_log"])
+
+    def test_setlog_rejects_missing_directory(self):
+        target = self.root / "missing" / "audit.log"
+        proc = self.run_cmd("setlog", target, ok=False)
+        self.assertIn("审计日志目录不存在", proc.stderr)
+        self.assertFalse((self.root / "dns-edit.conf").exists())
+
+    def test_explicit_corefile_overrides_broken_persisted_config(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026080602))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        (self.root / "dns-edit.conf").write_text("not valid json\n")
+
+        self.run_cmd(
+            "add", "override.example.test", "192.0.2.21",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.assertIn("override.example.test.\tIN\tA\t192.0.2.21", zfile.read_text())
+
+    def test_add_and_delete_write_json_audit_log(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026080603))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+
+        self.run_cmd(
+            "add", "AuditCase.example.test", "192.0.2.30",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.run_cmd(
+            "del", "auditcase.example.test", "192.0.2.30",
+            "--corefile", core, "--no-reload", "--no-backup", "--yes",
+        )
+
+        events = [json.loads(line) for line in (self.root / "dns-edit-audit.log").read_text().splitlines()]
+        self.assertEqual(["ADD_RECORD", "DELETE_RECORD"], [item["action"] for item in events])
+        self.assertEqual("AuditCase.example.test.", events[0]["fqdn"])
+        self.assertEqual("auditcase.example.test.", events[1]["fqdn"])
+        self.assertEqual("A", events[0]["rrtype"])
+        self.assertEqual("192.0.2.30", events[0]["value"])
+        self.assertEqual(str(core), events[0]["corefile"])
+        for event in events:
+            self.assertEqual("success", event["status"])
+            self.assertTrue(event["time"])
+            self.assertTrue(event["operator"])
+            self.assertTrue(event["host"])
+
+    def test_list_only_shows_address_records_and_exact_fqdn(self):
+        zfile = self.write(
+            "zones/example.zone",
+            zone(
+                "example.test", 2026080604,
+                "WebCase IN A 192.0.2.40\nweb6 IN AAAA 2001:db8::40\nmail IN MX 10 mail.example.test.",
+            ),
+        )
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+
+        listing = self.run_cmd("list", "--corefile", core)
+        self.assertIn("WebCase.example.test. IN A 192.0.2.40", listing.stdout)
+        self.assertIn("web6.example.test. IN AAAA 2001:db8::40", listing.stdout)
+        self.assertNotIn("SOA", listing.stdout)
+        self.assertNotIn(" IN NS ", listing.stdout)
+        self.assertNotIn("serial:", listing.stdout)
+        self.assertNotIn("Corefile:", listing.stdout)
+        self.assertNotIn(" IN MX ", listing.stdout)
+
+        exact = self.run_cmd("list", "webcase.example.test", "--corefile", core)
+        self.assertEqual("WebCase.example.test. IN A 192.0.2.40\n", exact.stdout)
+
+        whole_zone = self.run_cmd("list", "example.test", "--corefile", core)
+        self.assertIn("WebCase.example.test. IN A 192.0.2.40", whole_zone.stdout)
+        self.assertIn("web6.example.test. IN AAAA 2001:db8::40", whole_zone.stdout)
+
+    def test_list_supports_at_soa_file_without_origin(self):
+        zfile = self.write(
+            "zones/no-origin.zone",
+            "@ IN SOA ns1.example.test. hostmaster.example.test. (\n"
+            "  2026080605 3600 1800 604800 300 )\n"
+            "  IN NS ns1.example.test.\n"
+            "MixedCase IN A 192.0.2.50\n",
+        )
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        proc = self.run_cmd("list", "--corefile", core)
+        self.assertEqual("MixedCase.example.test. IN A 192.0.2.50\n", proc.stdout)
 
     def test_longest_suffix_selects_more_specific_zone_file(self):
         base = self.write("zones/base.zone", zone("example.test", 2026072301))
@@ -306,8 +485,8 @@ class DnsEditTest(unittest.TestCase):
             "(zonefile) {{\n file {}\n}}\nimport parts/*.conf\n".format(zfile),
         )
         proc = self.run_cmd("list", "--corefile", core)
-        self.assertIn("imported.test.", proc.stdout)
-        self.assertIn(str(zfile), proc.stdout)
+        self.assertIn("ns1.imported.test. IN A 192.0.2.10", proc.stdout)
+        self.assertNotIn(str(zfile), proc.stdout)
 
     def test_addzone_creates_dedicated_file_and_updates_corefile(self):
         zfile = self.write("zones/records.db", zone("csindex", 2026072401))
@@ -357,7 +536,8 @@ class DnsEditTest(unittest.TestCase):
         )
         self.assertIn("api.sse.example.test.\tIN\tA\t192.0.2.77", child.read_text())
         self.assertNotIn("api.sse.example.test.", base.read_text())
-        self.assertRegex(child.read_text(), r"20260729\d{2}")
+        date_prefix = datetime.date.today().strftime("%Y%m%d")
+        self.assertRegex(child.read_text(), date_prefix + r"\d{2}")
 
         self.run_cmd(
             "delzone", zone_dir, "sse.example.test", "--corefile", core,
@@ -482,9 +662,11 @@ class DnsEditTest(unittest.TestCase):
         bindir = self.root / "fake-bin"
         bindir.mkdir()
         dig = bindir / "dig"
+        serial_floor = int(datetime.date.today().strftime("%Y%m%d") + "98")
         dig.write_text(
             "#!/bin/sh\n"
-            "echo 'sse.example.test. 300 IN SOA ns1.sse.example.test. admin.sse.example.test. 2026072998 3600 1800 604800 300'\n"
+            "echo 'sse.example.test. 300 IN SOA ns1.sse.example.test. "
+            "admin.sse.example.test. {} 3600 1800 604800 300'\n".format(serial_floor)
         )
         dig.chmod(0o755)
         env = os.environ.copy()
@@ -494,7 +676,7 @@ class DnsEditTest(unittest.TestCase):
             "--no-reload", "--no-backup", env=env,
         )
         child = zone_dir / "db.sse.example.test"
-        self.assertIn("2026072999 ; serial", child.read_text())
+        self.assertIn("{} ; serial".format(serial_floor + 1), child.read_text())
 
     def test_direct_list_shows_zone_metadata_and_records(self):
         base = self.write(
@@ -510,7 +692,7 @@ class DnsEditTest(unittest.TestCase):
             "example.test:53 {{\n bind 10.200.101.200\n file {}\n transfer {{\n  to 10.200.101.201\n }}\n}}\n"
             "dev.example.test:53 {{\n file {}\n}}\n".format(base, child),
         )
-        proc = self.run_cmd("list", "--corefile", core)
+        proc = self.run_cmd("list", "--details", "--corefile", core)
         self.assertIn("Mode: direct-zone-files", proc.stdout)
         self.assertIn("- zone: example.test.", proc.stdout)
         self.assertIn("file: {}".format(base), proc.stdout)
@@ -522,7 +704,7 @@ class DnsEditTest(unittest.TestCase):
         self.assertIn("mail IN MX 10 mail.example.test.", proc.stdout)
         self.assertIn("api IN A 192.0.2.44", proc.stdout)
 
-        filtered = self.run_cmd("list", "dev.example.test", "--corefile", core)
+        filtered = self.run_cmd("list", "dev.example.test", "--details", "--corefile", core)
         self.assertIn("- zone: dev.example.test.", filtered.stdout)
         self.assertIn("api IN A 192.0.2.44", filtered.stdout)
         self.assertNotIn("- zone: example.test.", filtered.stdout)
@@ -710,7 +892,7 @@ class DnsEditTest(unittest.TestCase):
 
     def test_single_source_list_shows_source_and_runtime(self):
         source, _, _, core = self.enable_single_source()
-        proc = self.run_cmd("list", "--corefile", core)
+        proc = self.run_cmd("list", "--details", "--corefile", core)
         self.assertIn("Mode: source-runtime", proc.stdout)
         self.assertIn("Source: {}".format(source), proc.stdout)
         self.assertIn("source: {}".format(source), proc.stdout)

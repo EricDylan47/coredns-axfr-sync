@@ -22,7 +22,9 @@
 ## 二、命令总览
 
 ```text
-dns-edit list [zone] [--corefile PATH]
+dns-edit list [zone-or-fqdn] [--details] [--corefile PATH]
+dns-edit setcorefile [PATH]
+dns-edit setlog [PATH]
 dns-edit add <FQDN> <IP> [--corefile PATH]
 dns-edit del <FQDN> [IP] [--corefile PATH]
 dns-edit addzone <zone-dir> <zone> [options]
@@ -38,82 +40,36 @@ dns-edit splitzone <zone-file>             # 将共享多 SOA 文件拆成独立
 dns-edit <zone-file> add|del <record-line> # 历史接口
 ```
 
-## 三、`dns-edit list`：查看 zone 和 zone 条目
-
-### 3.1 查看全部 zone
+## 三、`dns-edit list`：默认只查看 A/AAAA
 
 ```bash
+# 所有已加载 zone 的 A/AAAA
 dns-edit list
-dns-edit list --corefile /opt/coredns/Corefile
-```
-
-直接文件模式示例输出：
-
-```text
-Corefile: /etc/coredns/Corefile
-Mode: direct-zone-files
-- zone: example.lab.
-  file: /etc/coredns/zones/db.example.lab
-  file_status: ok
-  serial: 2026072901
-  bind: 10.200.101.200
-  transfer_to: 10.200.101.201
-  records (4):
-    @ IN SOA ns1.example.lab. hostmaster.example.lab. ( 2026072901 3600 1800 604800 300 )
-    IN NS ns1.example.lab.
-    ns1 IN A 192.0.2.10
-    www IN A 192.0.2.20
-```
-
-`list` 当前列出：
-
-- Corefile 路径和模式；
-- zone 与实际文件路径；
-- 文件状态（`ok`、`missing`、`invalid`、`unreadable`）；
-- SOA serial；
-- `bind` 和 transfer 目标；
-- zone 文件内所有逻辑 DNS 条目；
-- 条目数量。
-
-`records` 是按 zone 文件原始逻辑记录展示的，包含 SOA、NS 以及 A/AAAA、MX、CNAME、TXT 等记录。多行 SOA 会在输出中折叠为一行，便于人工查看；脚本不会对记录内容做修改。
-
-只查看一个 zone：
-
-```bash
+# 精确查看 FQDN
+dns-edit list api.sse.example.lab
+# 参数是已加载 zone 时，查看该 zone 的全部 A/AAAA
 dns-edit list sse.example.lab
-dns-edit list sse.example.lab --corefile /opt/coredns/Corefile
 ```
 
-`list` 不会主动查询 DNS，不会 restart CoreDNS，也不保证 AXFR 已完成；主从实时状态需要使用：
+默认输出示例：
+
+```text
+api.sse.example.lab. IN A 10.200.101.100
+v6.sse.example.lab. IN AAAA 2001:db8::100
+```
+
+默认不显示 SOA、NS、serial、Corefile、文件路径、bind、transfer、MX/CNAME/TXT 等信息。FQDN 精确过滤不区分大小写，输出的 owner 名保留 zone 文件中的显示大小写。
+
+旧版详细视图仍保留，供排障使用：
 
 ```bash
-dig @10.200.101.200 sse.example.lab. SOA +short
-dig @10.200.101.201 sse.example.lab. SOA +short
-journalctl -u coredns -n 50 --no-pager
+dns-edit list --details
+dns-edit list sse.example.lab --details
 ```
 
-### 3.2 旧 source/runtime 模式的 list
+`--details` 显示 Corefile 和模式、zone/文件映射、文件状态、SOA serial、bind、transfer 以及该 zone 的全部逻辑记录。source/runtime 兼容模式下还会显示 source 和 runtime 文件。
 
-如果 Corefile 含有：
-
-```text
-# dns-edit-source: /etc/coredns/records.db
-```
-
-`list` 会从 source 文件展示 zone 条目，并同时显示 runtime 文件路径和状态：
-
-```text
-Mode: source-runtime
-Source: /etc/coredns/records.db
-- zone: sse.example.lab.
-  source: /etc/coredns/records.db
-  runtime: /etc/coredns/.dns-edit-runtime/records.sse.example.lab.db
-  runtime_status: ok
-  file_status: ok
-  serial: 2026072405
-  records (4):
-    ...
-```
+`list` 只读取配置文件，不主动查询 DNS、不 restart CoreDNS，也不保证 AXFR 已完成。运行态仍使用 `dig` 与 `journalctl` 验证。
 
 ## 四、普通记录管理
 
@@ -148,6 +104,57 @@ ssh -t root@10.200.101.200 dns-edit del api.sse.example.lab 10.200.101.100
 ```bash
 dns-edit del api.sse.example.lab 10.200.101.100 --yes
 ```
+
+### 4.1 域名大小写
+
+新增记录写入时保留用户输入的显示大小写：
+
+```bash
+dns-edit add abcdE.csindex 10.10.10.10
+# zone 文件写入：abcdE.csindex. IN A 10.10.10.10
+```
+
+DNS 匹配仍不区分大小写，因此 `abcde.csindex` 会被视为同一名称；重复检测、精确 `list` 和删除都采用大小写不敏感比较。
+
+### 4.2 默认 Corefile 配置
+
+```bash
+dns-edit setcorefile /opt/coredns/Corefile
+dns-edit setcorefile
+```
+
+配置默认写入 `/etc/dns-edit.conf`。路径优先级：
+
+1. 本次命令 `--corefile PATH`；
+2. 环境变量 `COREDNS_COREFILE`；
+3. `dns-edit setcorefile` 保存的路径；
+4. 内置 `/etc/coredns/Corefile`。
+
+`setcorefile` 会先检查文件存在并可被脚本解析，再原子写入配置；已有配置默认保留 `.bak`。环境变量 `DNS_EDIT_CONFIG` 可在测试或特殊部署中修改配置文件位置。
+
+### 4.3 增删审计日志
+
+成功执行 `add`、`del`、`addzone`、`delzone` 及历史接口增删后，追加一条 JSON Lines 日志。默认路径：
+
+```text
+/var/log/dns-edit-audit.log
+```
+
+可持久修改路径：
+
+```bash
+mkdir -p /data/log/coredns
+dns-edit setlog /data/log/coredns/dns-edit-audit.log
+dns-edit setlog
+```
+
+`setlog PATH` 要求父目录已存在，并立即创建或检查目标日志可写；不带 PATH 时只显示当前日志路径。路径优先级：
+
+1. 环境变量 `DNS_EDIT_AUDIT_LOG`；
+2. `dns-edit setlog` 在 `/etc/dns-edit.conf` 中保存的 `audit_log`；
+3. 内置 `/var/log/dns-edit-audit.log`。
+
+`setlog` 和 `setcorefile` 共用配置文件并保留彼此字段；`DNS_EDIT_CONFIG` 可同时改变该配置文件的位置。字段包括时间（带时区）、主机名、操作人、成功状态、操作类型、FQDN/zone、记录类型和值、Corefile 或 zone 文件。日志使用追加写、文件锁、`fsync`，新文件权限为 `0600`。正式修改前会预检日志可写性；不可写则拒绝修改 DNS 文件。`--dry-run` 不写成功日志。
 
 ## 五、增加和删除完整 `$ORIGIN` 模块
 
@@ -242,13 +249,18 @@ dns-edit enabledirect /etc/coredns/zones \
 - Corefile 只能通过 import/snippet 引入时，涉及写 Corefile 的命令会拒绝；
 - `addzone` 默认只修改 Master；加 `--sync-slave` 后会通过 SSH 读取并尝试修改 Slave Corefile，再按需 restart Slave；
 - `del`、`delzone` 默认二次确认；
+- 新增记录保留输入显示大小写，但匹配、查重和删除不区分大小写；
+- 正式增删要求审计日志可写，默认 `/var/log/dns-edit-audit.log`；
 - 默认保留 `.bak`，可用 `--no-backup` 关闭；
 - `--no-reload` 仅适合测试，生产不要跳过 restart。
 
 ## 七、参数
 
 ```text
---corefile PATH       默认 /etc/coredns/Corefile
+--corefile PATH       单次覆盖默认 Corefile，优先级最高
+setcorefile [PATH]     持久设置或查看默认 Corefile（/etc/dns-edit.conf）
+setlog [PATH]          持久设置或查看审计日志路径（同一配置文件）
+--details             list 显示旧版完整 zone/SOA/serial/Corefile 详情
 --dry-run             只显示计划，不写文件、不 restart
 --no-reload           写文件但不 restart（测试用）
 --no-backup           不生成 .bak
@@ -280,4 +292,4 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```
 
-当前测试覆盖 36 项：普通记录增删、最长后缀、直接 zone 文件 `addzone/delzone`、`enabledirect` 迁移、`dns-edit list` 的 zone 元数据和条目展示、source/runtime 兼容、高危确认、事务回滚、splitzone、import/snippet、根 server block、历史接口兼容，以及 `--sync-slave` 的 dry-run、写入、重复检测、best-effort 失败和 strict 回滚。
+当前测试覆盖 46 项：普通记录增删、域名大小写保留和大小写不敏感匹配、持久 Corefile 与审计日志路径配置、配置字段互相保留、JSON 审计、精简/详细 list、最长后缀、直接 zone 文件 `addzone/delzone`、`enabledirect` 迁移、source/runtime 兼容、高危确认、事务回滚、splitzone、import/snippet、根 server block、历史接口兼容，以及 `--sync-slave` 的 dry-run、写入、重复检测、best-effort 失败和 strict 回滚。
