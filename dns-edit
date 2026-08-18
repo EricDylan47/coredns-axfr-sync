@@ -8,8 +8,11 @@ New interface:
   dns-edit list [zone-or-fqdn]
   dns-edit setcorefile [path]
   dns-edit setlog [path]
+  dns-edit history [index]
+  dns-edit rollback [1-100]
   dns-edit addzone <zone-dir> <zone>
   dns-edit delzone <zone-dir> <zone>
+  dns-edit splitblock [--corefile <path>]
   dns-edit enabledirect <zone-dir>
   dns-edit enablesource <source-file>
 
@@ -48,6 +51,9 @@ class EditError(Exception):
 DEFAULT_COREFILE = "/etc/coredns/Corefile"
 DEFAULT_CONFIG_FILE = "/etc/dns-edit.conf"
 DEFAULT_AUDIT_LOG = "/var/log/dns-edit-audit.log"
+HISTORY_LIMIT = 100
+
+_HISTORY_TRANSACTION = None
 
 
 def eprint(message):
@@ -118,6 +124,426 @@ def audit_preflight():
         os.close(fd)
     except OSError as exc:
         raise EditError("审计日志不可写，已拒绝执行变更 {}: {}".format(path, exc))
+
+
+def history_directory(corefile=None):
+    """Return the history directory for one CoreDNS installation."""
+    override = os.environ.get("DNS_EDIT_HISTORY_DIR")
+    if override:
+        return os.path.abspath(os.path.normpath(override))
+    selected = resolve_corefile(corefile)
+    return os.path.join(os.path.dirname(selected) or ".", ".dns-edit-history")
+
+
+def history_preflight(path):
+    """Create and verify the history directory before any edit starts."""
+    try:
+        if not os.path.isdir(path):
+            os.makedirs(path, mode=0o700)
+        fd, probe = tempfile.mkstemp(prefix=".dns-edit-history-probe-", dir=path)
+        os.close(fd)
+        os.unlink(probe)
+    except OSError as exc:
+        raise EditError("历史版本目录不可写，已拒绝执行变更 {}: {}".format(path, exc))
+
+
+def command_corefile(argv):
+    """Resolve the Corefile associated with a modern mutating command."""
+    for index, token in enumerate(argv):
+        if token == "--corefile" and index + 1 < len(argv):
+            return resolve_corefile(argv[index + 1])
+        if token.startswith("--corefile="):
+            return resolve_corefile(token.split("=", 1)[1])
+    return resolve_corefile()
+
+
+def history_command_context(argv):
+    """Return history metadata for commands that edit local DNS state."""
+    if not argv or "--dry-run" in argv or "--help" in argv or "-h" in argv:
+        return None
+    action = argv[0]
+    if action in ("add", "del", "addzone", "delzone", "splitzone", "splitblock", "enablesource", "enabledirect"):
+        corefile = command_corefile(argv)
+        return history_directory(corefile), corefile
+    if len(argv) >= 2 and argv[1] in ("add", "del"):
+        # Keep legacy edits in the default installation history so the same
+        # ``dns-edit rollback`` command can restore them.
+        corefile = resolve_corefile()
+        return history_directory(corefile), corefile
+    return None
+
+
+def begin_history_transaction(argv):
+    global _HISTORY_TRANSACTION
+    context = history_command_context(argv)
+    if context is None:
+        _HISTORY_TRANSACTION = None
+        return
+    root, corefile = context
+    history_preflight(root)
+    _HISTORY_TRANSACTION = {
+        "root": root,
+        "corefile": corefile,
+        "command": list(argv),
+        "files": {},
+    }
+
+
+def file_history_state(path):
+    """Capture a file before modification in a JSON-serializable form."""
+    path = os.path.abspath(os.path.normpath(path))
+    if not os.path.exists(path):
+        return {"path": path, "existed": False}
+    if not os.path.isfile(path):
+        raise EditError("历史版本只支持普通文件：{}".format(path))
+    current_stat = os.stat(path)
+    try:
+        with open(path, "rb") as handle:
+            content = handle.read()
+    except OSError as exc:
+        raise EditError("无法保存历史版本 {}: {}".format(path, exc))
+    return {
+        "path": path,
+        "existed": True,
+        "mode": stat.S_IMODE(current_stat.st_mode),
+        "uid": current_stat.st_uid,
+        "gid": current_stat.st_gid,
+        "content": base64.b64encode(content).decode("ascii"),
+    }
+
+
+def capture_history_before_write(path):
+    """Record the original state once per path in the active edit."""
+    if _HISTORY_TRANSACTION is None:
+        return
+    path = os.path.abspath(os.path.normpath(path))
+    if path in _HISTORY_TRANSACTION["files"]:
+        return
+    _HISTORY_TRANSACTION["files"][path] = file_history_state(path)
+
+
+def discard_history_transaction():
+    global _HISTORY_TRANSACTION
+    _HISTORY_TRANSACTION = None
+
+
+def history_entry_paths(root):
+    return sorted(glob.glob(os.path.join(root, "entry-*.json")))
+
+
+def commit_history_transaction():
+    """Persist one successful edit and retain only the newest history entries."""
+    global _HISTORY_TRANSACTION
+    transaction = _HISTORY_TRANSACTION
+    _HISTORY_TRANSACTION = None
+    if not transaction or not transaction["files"]:
+        return None
+    root = transaction["root"]
+    manifest = {
+        "version": 1,
+        "created_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(),
+        "command": transaction["command"],
+        "corefile": transaction["corefile"],
+        "files": list(transaction["files"].values()),
+    }
+    filename = "entry-{:020d}-{}.json".format(time.time_ns(), os.getpid())
+    target = os.path.join(root, filename)
+    directory_fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        fd, temp_path = tempfile.mkstemp(prefix=".dns-edit-history-", dir=root, text=True)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(manifest, handle, ensure_ascii=False, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, target)
+        except Exception:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+        entries = history_entry_paths(root)
+        for old_path in entries[:-HISTORY_LIMIT]:
+            os.unlink(old_path)
+    except OSError as exc:
+        raise EditError("保存历史版本失败：{}".format(exc))
+    finally:
+        os.close(directory_fd)
+    return target
+
+
+def read_history_manifest(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            manifest = json.load(handle)
+    except (OSError, ValueError) as exc:
+        raise EditError("无法读取历史版本 {}: {}".format(path, exc))
+    if manifest.get("version") != 1 or not isinstance(manifest.get("files"), list):
+        raise EditError("历史版本格式不受支持：{}".format(path))
+    return manifest
+
+
+def restore_file_history_state(item):
+    """Restore one file state without creating a new history entry."""
+    path = item["path"]
+    if not item.get("existed"):
+        if os.path.exists(path):
+            if not os.path.isfile(path):
+                raise EditError("回滚删除目标不是普通文件：{}".format(path))
+            os.unlink(path)
+        return
+    try:
+        content = base64.b64decode(item.get("content", "").encode("ascii"), validate=True)
+    except Exception as exc:
+        raise EditError("历史文件内容损坏 {}: {}".format(path, exc))
+    parent = os.path.dirname(path) or "."
+    if not os.path.isdir(parent):
+        os.makedirs(parent)
+    fd, temp_path = tempfile.mkstemp(prefix=".dns-edit-rollback-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temp_path, int(item.get("mode", 0o644)))
+        if hasattr(os, "chown"):
+            try:
+                os.chown(temp_path, int(item.get("uid", -1)), int(item.get("gid", -1)))
+            except (PermissionError, OSError):
+                pass
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
+
+def format_history_command(command):
+    """Return one stored command in a shell-readable form."""
+    values = [str(item) for item in (command or [])]
+    if not values:
+        return "dns-edit <未知命令>"
+    return "dns-edit " + " ".join(shlex.quote(item) for item in values)
+
+
+def describe_history_operation(command):
+    """Return a concise operator-facing summary for one history entry."""
+    values = [str(item) for item in (command or [])]
+    if not values:
+        return "未知操作"
+    try:
+        event = audit_event_for_argv(values)
+    except Exception:
+        event = None
+    if event:
+        action = event.get("action")
+        if action == "ADD_RECORD":
+            return "添加记录 {} {} {}".format(
+                str(event.get("fqdn", "-")).rstrip("."), event.get("rrtype", "-"), event.get("value", "-")
+            )
+        if action == "DELETE_RECORD":
+            return "删除记录 {} {} {}".format(
+                str(event.get("fqdn", "-")).rstrip("."), event.get("rrtype", "-"), event.get("value", "-")
+            )
+        if action == "ADD_ZONE":
+            return "添加 zone {}".format(str(event.get("zone", "-")).rstrip("."))
+        if action == "DELETE_ZONE":
+            return "删除 zone {}".format(str(event.get("zone", "-")).rstrip("."))
+        if action == "SPLIT_SERVER_BLOCKS":
+            return "拆分 Corefile server block"
+        if action == "LEGACY_ADD_RECORD":
+            return "旧接口添加记录 {}".format(event.get("record", "-"))
+        if action == "LEGACY_DELETE_RECORD":
+            return "旧接口删除记录 {}".format(event.get("record", "-"))
+    labels = {
+        "splitzone": "拆分共享 zone 文件",
+        "enablesource": "迁移到 source/runtime 模式",
+        "enabledirect": "迁移到独立 zone 文件模式",
+    }
+    return labels.get(values[0], "执行 {}".format(format_history_command(values)))
+
+
+def history_file_description(item):
+    path = os.path.abspath(os.path.normpath(str(item.get("path", "-"))))
+    if not item.get("existed"):
+        return "{}（操作前不存在，本次操作创建）".format(path)
+    try:
+        content = base64.b64decode(str(item.get("content", "")).encode("ascii"), validate=True)
+        size = len(content)
+    except Exception:
+        size = "未知"
+    return "{}（操作前已存在，{} 字节）".format(path, size)
+
+
+def history_main(argv):
+    parser = argparse.ArgumentParser(
+        description="查看 dns-edit 最近一百次历史操作；序号 1 表示最近一次"
+    )
+    parser.add_argument("index", nargs="?", type=int, help="查看指定序号详情，1 表示最近一次")
+    parser.add_argument("--corefile")
+    args = parser.parse_args(argv)
+    if args.index is not None and args.index < 1:
+        raise EditError("history 序号必须是正整数")
+
+    corefile = resolve_corefile(args.corefile)
+    root = history_directory(corefile)
+    if not os.path.isdir(root):
+        print("[INFO] 暂无历史操作：{}".format(root))
+        return 0
+
+    directory_fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_SH)
+        entry_paths = list(reversed(history_entry_paths(root)))
+        if not entry_paths:
+            print("[INFO] 暂无历史操作：{}".format(root))
+            return 0
+        entries = [(path, read_history_manifest(path)) for path in entry_paths]
+
+        if args.index is None:
+            print("历史目录：{}".format(root))
+            print("历史数量：{}/{}（序号 1 为最近一次）".format(len(entries), HISTORY_LIMIT))
+            for index, (_, manifest) in enumerate(entries, 1):
+                print("{:>3}. {} | {}".format(
+                    index,
+                    manifest.get("created_at", "-"),
+                    describe_history_operation(manifest.get("command") or []),
+                ))
+            print("查看详情：dns-edit history <序号>")
+            print("执行回滚：dns-edit rollback <次数>")
+            return 0
+
+        if args.index > len(entries):
+            raise EditError("当前仅有 {} 次历史操作，没有第 {} 次".format(len(entries), args.index))
+        path, manifest = entries[args.index - 1]
+        print("历史序号：{}（1 为最近一次）".format(args.index))
+        print("操作时间：{}".format(manifest.get("created_at", "-")))
+        print("操作内容：{}".format(describe_history_operation(manifest.get("command") or [])))
+        print("完整命令：{}".format(format_history_command(manifest.get("command") or [])))
+        print("Corefile：{}".format(manifest.get("corefile", corefile)))
+        print("历史文件：{}".format(path))
+        print("涉及文件：")
+        for item in manifest.get("files") or []:
+            print("  - {}".format(history_file_description(item)))
+        return 0
+    finally:
+        os.close(directory_fd)
+
+def require_yes_confirmation(title, assume_yes=False):
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        raise EditError("{}需要交互确认；人工执行请在终端输入 y，自动化执行请显式加 --yes".format(title))
+    entered = input("确认继续？[y/N] ").strip().lower()
+    if entered not in ("y", "yes"):
+        raise EditError("未确认，操作已取消")
+
+
+def rollback_main(argv):
+    parser = argparse.ArgumentParser(description="恢复 dns-edit 最近一百次编辑中的历史版本")
+    parser.add_argument("steps", nargs="?", type=int, default=1, help="回退修改次数，范围 1-100，默认 1")
+    parser.add_argument("--corefile")
+    parser.add_argument("--no-reload", action="store_true", help="恢复文件后不 reload/restart CoreDNS（仅测试使用）")
+    parser.add_argument("-y", "--yes", dest="assume_yes", action="store_true", help="跳过 y/N 确认")
+    args = parser.parse_args(argv)
+    if args.steps < 1 or args.steps > HISTORY_LIMIT:
+        raise EditError("rollback 次数必须在 1-{} 之间".format(HISTORY_LIMIT))
+    corefile = resolve_corefile(args.corefile)
+    root = history_directory(corefile)
+    if not os.path.isdir(root):
+        raise EditError("没有可用的历史版本：{}".format(root))
+
+    directory_fd = os.open(root, os.O_RDONLY)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        entry_paths = history_entry_paths(root)
+        if len(entry_paths) < args.steps:
+            raise EditError("当前仅有 {} 次可回滚编辑，无法回退 {} 次".format(len(entry_paths), args.steps))
+        selected_paths = entry_paths[-args.steps:]
+        selected = [(path, read_history_manifest(path)) for path in selected_paths]
+
+        print("[HIGH RISK] 即将回退最近 {} 次编辑：".format(args.steps))
+        for index, (_, manifest) in enumerate(reversed(selected), 1):
+            command = " ".join(shlex.quote(str(item)) for item in manifest.get("command") or [])
+            print("  {}. {}  dns-edit {}".format(index, manifest.get("created_at", "-"), command))
+        require_yes_confirmation("回滚操作", args.assume_yes)
+
+        affected_paths = []
+        seen = set()
+        for _, manifest in selected:
+            for item in manifest["files"]:
+                path = os.path.abspath(os.path.normpath(item["path"]))
+                if path not in seen:
+                    seen.add(path)
+                    affected_paths.append(path)
+        recovery = {path: file_history_state(path) for path in affected_paths}
+        serial_floors = capture_zone_serial_floors(affected_paths)
+        # Record-only history changes zone data without changing Corefile
+        # topology. Keep the running process in that case so CoreDNS can
+        # compare the old/new SOA serial and emit NOTIFY. Structural history
+        # entries restore the Corefile itself and still require a restart.
+        corefile_changed = os.path.abspath(corefile) in set(affected_paths)
+
+        try:
+            # Undo newest edits first.  Applying N entries reaches the state
+            # immediately before the oldest selected edit.
+            for _, manifest in reversed(selected):
+                for item in reversed(manifest["files"]):
+                    restore_file_history_state(item)
+            serial_changes = advance_rollback_zone_serials(
+                corefile, affected_paths, serial_floors
+            )
+            for zone, path, old, new in serial_changes:
+                print("[OK] 回滚内容已恢复，zone {} serial {} -> {}（保持主从递增）".format(
+                    zone, old, new
+                ))
+            if not args.no_reload:
+                print("[OK] {}".format(reload_service(
+                    corefile_changed=corefile_changed, corefile=corefile
+                )))
+                if not corefile_changed:
+                    mapping_by_key = {}
+                    for mapping in discover_corefile(corefile):
+                        path = os.path.abspath(os.path.normpath(mapping["file"]))
+                        for mapped_zone in mapping.get("zones") or []:
+                            mapping_by_key[(path, canonical_zone(mapped_zone))] = mapping
+                    for zone, path, _, new in serial_changes:
+                        mapping = mapping_by_key.get((
+                            os.path.abspath(os.path.normpath(path)), canonical_zone(zone)
+                        ))
+                        if mapping is not None:
+                            ensure_secondary_sync(mapping, zone, new, corefile=corefile)
+        except Exception as exc:
+            for path in reversed(affected_paths):
+                try:
+                    restore_file_history_state(recovery[path])
+                except Exception:
+                    pass
+            if not args.no_reload:
+                try:
+                    reload_service(corefile_changed=corefile_changed, corefile=corefile)
+                except Exception:
+                    pass
+            raise EditError("回滚失败，已尝试恢复回滚前状态：{}".format(exc))
+
+        for path in selected_paths:
+            os.unlink(path)
+        if args.no_reload:
+            print("[OK] 已回退最近 {} 次编辑，未 reload/restart CoreDNS（--no-reload）".format(args.steps))
+        else:
+            print("[OK] 已回退最近 {} 次编辑".format(args.steps))
+        if any("--sync-slave" in (manifest.get("command") or []) for _, manifest in selected):
+            print("[WARN] rollback 只恢复本机文件，不会自动撤销 Slave Corefile 的 SSH 同步修改")
+        return 0
+    finally:
+        os.close(directory_fd)
     return path
 
 
@@ -633,9 +1059,20 @@ def cli_option_value(items, option, default=None):
 
 def audit_event_for_argv(argv):
     """Describe one successful mutating command for the JSON-lines audit log."""
-    if not argv or "--dry-run" in argv:
+    if not argv or "--dry-run" in argv or "--help" in argv or "-h" in argv:
         return None
     action = argv[0]
+    if action == "rollback":
+        values = cli_positionals(argv[1:], {"--corefile"})
+        try:
+            steps = int(values[0]) if values else 1
+        except ValueError:
+            raise EditError("rollback 次数必须是 1-{} 的整数".format(HISTORY_LIMIT))
+        return {
+            "action": "ROLLBACK",
+            "steps": steps,
+            "corefile": resolve_corefile(cli_option_value(argv, "--corefile")),
+        }
     if action in ("add", "del"):
         values = cli_positionals(argv[1:], {"--corefile"})
         fqdn, rrtype, value = parse_new_record(values, action)
@@ -661,6 +1098,11 @@ def audit_event_for_argv(argv):
                 "corefile": resolve_corefile(cli_option_value(argv, "--corefile")),
             }
         return None
+    if action == "splitblock":
+        return {
+            "action": "SPLIT_SERVER_BLOCKS",
+            "corefile": resolve_corefile(cli_option_value(argv, "--corefile")),
+        }
     if len(argv) >= 3 and argv[1] in ("add", "del"):
         return {
             "action": "LEGACY_ADD_RECORD" if argv[1] == "add" else "LEGACY_DELETE_RECORD",
@@ -735,6 +1177,83 @@ def bump_serial(lines, block):
     return set_serial(lines, block, block["serial"] + 1)
 
 
+def capture_zone_serial_floors(paths):
+    """Remember the newest local serial seen before a rollback.
+
+    Restoring historical bytes verbatim can lower an SOA serial. A secondary
+    that already saw the newer serial will then reject the restored content.
+    Keep the pre-rollback values as lower bounds so rollback can restore the
+    old records while still publishing a strictly newer DNS version.
+    """
+    floors = {}
+    for path in paths:
+        if not os.path.isfile(path):
+            continue
+        try:
+            lines = read_lines(path)
+            blocks = find_zone_blocks(lines)
+        except (OSError, EditError):
+            continue
+        normalized = os.path.abspath(os.path.normpath(path))
+        for block in blocks:
+            key = (normalized, canonical_zone(block["zone"]))
+            floors[key] = max(floors.get(key, 0), int(block["serial"]))
+    return floors
+
+
+def advance_rollback_zone_serials(corefile, affected_paths, serial_floors):
+    """Raise restored SOA serials above local and reachable Slave values."""
+    affected = {
+        os.path.abspath(os.path.normpath(path)) for path in affected_paths
+    }
+    mapping_by_key = {}
+    try:
+        mappings = discover_corefile(corefile)
+    except (OSError, EditError):
+        mappings = []
+    for mapping in mappings:
+        path = os.path.abspath(os.path.normpath(mapping["file"]))
+        for zone in mapping.get("zones") or []:
+            mapping_by_key[(path, canonical_zone(zone))] = mapping
+
+    changes = []
+    for path in sorted(affected):
+        if not os.path.isfile(path):
+            continue
+        try:
+            lines = read_lines(path)
+            blocks = find_zone_blocks(lines)
+        except (OSError, EditError):
+            continue
+        if not blocks:
+            continue
+        changed = False
+        for block in blocks:
+            zone = canonical_zone(block["zone"])
+            floor = max(
+                int(block["serial"]),
+                int(serial_floors.get((path, zone), 0)),
+            )
+            mapping = mapping_by_key.get((path, zone))
+            if mapping is not None:
+                for target in mapping.get("transfers") or []:
+                    server = usable_ip(target)
+                    if not server:
+                        continue
+                    try:
+                        _, remote_serial = query_soa(server, zone)
+                    except Exception:
+                        remote_serial = None
+                    if remote_serial is not None:
+                        floor = max(floor, int(remote_serial))
+            old, new = set_serial(lines, block, floor + 1)
+            changes.append((zone, path, old, new))
+            changed = True
+        if changed:
+            atomic_write(path, lines, backup=False)
+    return changes
+
+
 def validate_block(lines, block, zone):
     checker = shutil.which("named-checkzone")
     if not checker:
@@ -762,6 +1281,7 @@ def validate_block(lines, block, zone):
 
 
 def atomic_write(path, lines, backup=True, template_path=None):
+    capture_history_before_write(path)
     directory = os.path.dirname(path) or "."
     exists = os.path.exists(path)
     if exists:
@@ -794,29 +1314,82 @@ def atomic_write(path, lines, backup=True, template_path=None):
         raise
 
 
-def reload_service(corefile_changed=False):
-    """Restart CoreDNS so file changes also trigger NOTIFY/AXFR reliably.
+def privileged_systemctl_command(systemctl, *arguments):
+    """Build a non-interactive systemctl command for root or an operator.
 
-    CoreDNS' systemd ``ExecReload=/bin/kill -USR1`` refreshes file zones, but
-    in the tested 1.14.6 setup it does not reliably emit transfer NOTIFYs to
-    secondary servers.  A full restart is therefore used for both ordinary
-    record edits and Corefile changes.  ``corefile_changed`` is retained for
-    API compatibility and to keep the success message informative.
+    Root can invoke systemctl directly.  A non-root operator must have the
+    requested command configured as NOPASSWD in sudoers; ``-n`` deliberately
+    prevents dns-edit from hanging on a password prompt.
+    """
+    command = [systemctl] + list(arguments)
+    if os.geteuid() == 0:
+        return command
+    sudo = shutil.which("sudo")
+    if not sudo:
+        raise EditError(
+            "当前用户不是 root 且找不到 sudo，无法执行 systemctl；"
+            "请安装 sudo 并配置 NOPASSWD 权限"
+        )
+    return [sudo, "-n"] + command
+
+
+def reload_settle_seconds():
+    """Return the post-USR1 settle interval used to avoid coalesced reloads."""
+    value = os.environ.get("DNS_EDIT_RELOAD_SETTLE_SECONDS", "3.0")
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        raise EditError("DNS_EDIT_RELOAD_SETTLE_SECONDS 必须是数字")
+    if seconds < 0 or seconds > 30:
+        raise EditError("DNS_EDIT_RELOAD_SETTLE_SECONDS 必须在 0-30 秒之间")
+    return seconds
+
+
+def reload_service(corefile_changed=False, corefile=None):
+    """Reload zone data in-place, but restart when the Corefile changed.
+
+    With every authoritative zone in its own server block, CoreDNS 1.14.6's
+    USR1 reload observes the old and new SOA serial in the same process and
+    emits the correct zone NOTIFY.  Restarting after an ordinary record edit
+    loses that comparison state and can miss NOTIFY, so restart is reserved
+    for Corefile topology changes such as addzone/delzone/splitblock.
+
+    systemctl considers ExecReload complete as soon as SIGUSR1 is delivered,
+    while CoreDNS finishes its in-process reload asynchronously. A second
+    dns-edit command arriving immediately can otherwise have its signal
+    coalesced and miss NOTIFY. Serialize service actions and keep the lock for
+    a short settle interval after ordinary reloads.
     """
     systemctl = shutil.which("systemctl")
     if systemctl:
-        proc = subprocess.run(
-            [systemctl, "restart", "coredns"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            universal_newlines=True,
-        )
-        if proc.returncode == 0:
-            if corefile_changed:
-                return "systemctl restart coredns 成功（Corefile 已重新加载）"
-            return "systemctl restart coredns 成功（已触发 zone reload/NOTIFY）"
-        detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
-        raise EditError("systemctl restart coredns 失败：{}".format(detail or "未知错误"))
+        action = "restart" if corefile_changed else "reload"
+        command = privileged_systemctl_command(systemctl, action, "coredns")
+        lock_root = history_directory(corefile)
+        history_preflight(lock_root)
+        service_lock = open(os.path.join(lock_root, ".coredns-reload.lock"), "a+")
+        try:
+            fcntl.flock(service_lock.fileno(), fcntl.LOCK_EX)
+            proc = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            if proc.returncode == 0:
+                if corefile_changed:
+                    return "systemctl restart coredns 成功（Corefile 已重新加载）"
+                seconds = reload_settle_seconds()
+                if seconds:
+                    time.sleep(seconds)
+                return "systemctl reload coredns 成功（已触发 zone reload/NOTIFY）"
+            detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
+            if os.geteuid() != 0:
+                detail = "{}；请确认 sudoers 已允许 NOPASSWD systemctl {} coredns".format(
+                    detail or "sudo 非交互执行失败", action
+                )
+            raise EditError("systemctl {} coredns 失败：{}".format(action, detail or "未知错误"))
+        finally:
+            service_lock.close()
 
     # Keep a best-effort fallback for minimal installations without systemd.
     # It refreshes local file zones, but cannot guarantee AXFR NOTIFY delivery.
@@ -857,11 +1430,69 @@ def ssh_base_command(user, host, port, timeout):
     ]
 
 
+def secondary_ssh_settings():
+    """Return SSH/service settings used for automatic Slave refresh.
+
+    Ordinary add/del/rollback commands do not expose the addzone-specific SSH
+    flags.  Reuse the same environment variables so existing deployments can
+    override the defaults without adding more command-line parameters.
+    """
+    user = os.environ.get("DNS_EDIT_SSH_USER", "root")
+    try:
+        port = int(os.environ.get("DNS_EDIT_SSH_PORT", "22"))
+        timeout = int(os.environ.get("DNS_EDIT_SSH_TIMEOUT", "5"))
+    except ValueError:
+        raise EditError("DNS_EDIT_SSH_PORT 和 DNS_EDIT_SSH_TIMEOUT 必须是整数")
+    if port <= 0 or timeout <= 0:
+        raise EditError("SSH 端口和超时必须是正整数")
+    service = os.environ.get("DNS_EDIT_SLAVE_SERVICE", "coredns").strip()
+    if not service or not re.match(r"^[A-Za-z0-9_.@:-]+$", service):
+        raise EditError("DNS_EDIT_SLAVE_SERVICE 包含非法字符")
+    return user, port, timeout, service
+
+
+def remote_secondary_service_action(host, action):
+    """Run reload/restart on a Slave through non-interactive SSH."""
+    if action not in ("reload", "restart"):
+        raise EditError("不支持的 Slave 服务操作：{}".format(action))
+    user, port, timeout, service = secondary_ssh_settings()
+    script = """\
+set -eu
+action=$1
+service=$2
+if [ "$(id -u)" -eq 0 ]; then
+    systemctl "$action" "$service"
+else
+    sudo -n systemctl "$action" "$service"
+fi
+"""
+    command = ssh_base_command(user, host, port, timeout) + [
+        "sh", "-s", "--", action, service,
+    ]
+    proc = subprocess.run(
+        command,
+        input=script,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip().replace("\n", " | ")
+        raise EditError(
+            "SSH {} Slave {} 的 {} 失败：{}".format(
+                ssh_destination(user, host), service, action,
+                detail or "退出码 {}".format(proc.returncode),
+            )
+        )
+    return (proc.stdout or "").strip()
+
+
 def read_remote_corefile(user, host, port, timeout, path):
     command = ssh_base_command(user, host, port, timeout)
     command.extend(["cat", "--", path])
     proc = subprocess.run(
         command,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         universal_newlines=True,
@@ -895,6 +1526,52 @@ def top_level_server_zones(lines):
         if depth < 0:
             depth = 0
     return found
+
+
+def top_level_server_blocks(lines):
+    """Return physical top-level server block spans and their zone headers."""
+    blocks = []
+    depth = 0
+    current = None
+    for index, raw in enumerate(lines):
+        text = clean_line(raw)
+        opens = text.count("{") if text else 0
+        closes = text.count("}") if text else 0
+        if depth == 0 and opens:
+            header = text.split("{", 1)[0].strip()
+            zones = parse_server_header(header)
+            current = {"start": index, "end": None, "zones": zones}
+        depth += opens - closes
+        if current is not None and depth == 0:
+            current["end"] = index + 1
+            blocks.append(current)
+            current = None
+        if depth < 0:
+            raise EditError("Corefile 大括号不匹配")
+    if depth != 0:
+        raise EditError("Corefile 大括号不匹配")
+    return blocks
+
+
+def remove_independent_remote_zone_block(lines, zone):
+    """Remove exactly one one-zone secondary block from a remote Corefile."""
+    zone = canonical_zone(zone)
+    matches = [item for item in top_level_server_blocks(lines) if zone in item["zones"]]
+    if not matches:
+        return list(lines), False
+    if len(matches) != 1:
+        raise EditError("Slave Corefile 中 zone {} 出现多次，拒绝自动删除".format(zone))
+    block = matches[0]
+    if block["zones"] != [zone]:
+        raise EditError("Slave zone {} 位于共享 server block，拒绝自动删除".format(zone))
+    result = list(lines)
+    start, end = block["start"], block["end"]
+    if start > 0 and not result[start - 1].strip():
+        start -= 1
+    elif end < len(result) and not result[end].strip():
+        end += 1
+    del result[start:end]
+    return result, True
 
 
 def slave_zone_block(zone, slave_ip, master_ip):
@@ -965,6 +1642,49 @@ def prepare_slave_sync(args, zone, master_ip, secondary_ips):
     return plans
 
 
+def prepare_slave_delete(args, zone, secondary_ips):
+    """Read Slave Corefiles and prepare removal of one independent block."""
+    if not getattr(args, "sync_slave", False):
+        return []
+    targets = []
+    for item in secondary_ips or []:
+        target = usable_ip(item)
+        if target and target not in targets:
+            targets.append(target)
+    if not targets:
+        message = "没有可通过 SSH 同步的 Slave transfer IP"
+        if getattr(args, "require_slave_sync", False):
+            raise EditError(message)
+        print("[WARN] {}，继续只修改 Master".format(message))
+        return []
+    plans = []
+    for target in targets:
+        try:
+            old_lines = read_remote_corefile(
+                args.ssh_user, target, args.ssh_port, args.ssh_timeout,
+                args.slave_corefile,
+            )
+            if any(clean_line(line).split(None, 1)[0] == "import" for line in old_lines if clean_line(line)):
+                raise EditError("Slave Corefile 含 import，无法安全判断未展开的 zone 配置")
+            new_lines, removed = remove_independent_remote_zone_block(old_lines, zone)
+            if not removed:
+                print("[INFO] Slave {} 已不包含 zone {}，跳过 Corefile 删除".format(target, canonical_zone(zone)))
+                plans.append({"host": target, "old": old_lines, "new": None, "already": True})
+                continue
+            plans.append({"host": target, "old": old_lines, "new": new_lines, "already": False})
+            print("[PLAN] Slave {} Corefile={} 将删除 secondary zone {}".format(
+                target, args.slave_corefile, canonical_zone(zone)))
+            print(format_diff(
+                "ssh://{}@{}:{}".format(args.ssh_user, target, args.slave_corefile),
+                old_lines, new_lines,
+            ).rstrip())
+        except Exception as exc:
+            if getattr(args, "require_slave_sync", False):
+                raise EditError("准备删除 Slave {} 配置失败：{}".format(target, exc))
+            print("[WARN] 准备删除 Slave {} 配置失败：{}；继续只修改 Master".format(target, exc))
+    return plans
+
+
 def apply_remote_corefile(user, host, port, timeout, path, service, lines, backup, restart):
     """Atomically install a remote Corefile and optionally restart its service."""
     payload = base64.b64encode("".join(lines).encode("utf-8")).decode("ascii")
@@ -995,11 +1715,18 @@ if [ "$backup_flag" = 1 ] && [ -f "$path" ]; then
     cp -p "$path" "$path.bak"
 fi
 mv "$tmp" "$path"
+restart_service() {{
+    if [ "$(id -u)" -eq 0 ]; then
+        systemctl restart "$service"
+    else
+        sudo -n systemctl restart "$service"
+    fi
+}}
 if [ "$restart_flag" = 1 ]; then
-    if ! systemctl restart "$service"; then
+    if ! restart_service; then
         if [ "$old_present" = 1 ]; then
             cp -p "$rollback" "$path"
-            systemctl restart "$service" || true
+            restart_service || true
         fi
         rm -f "$rollback"
         exit 1
@@ -1101,6 +1828,108 @@ def verify_local(mapping, zone, expected_serial, timeout=60, interval=2):
         if time.time() >= deadline:
             return False, last_message
         time.sleep(min(interval, max(0, deadline - time.time())))
+
+
+def verify_secondaries(mapping, zone, expected_serial, timeout=0, interval=1):
+    """Check every usable transfer target for the expected zone serial."""
+    targets = []
+    for item in mapping.get("transfers") or []:
+        server = usable_ip(item)
+        if server and server not in targets:
+            targets.append(server)
+    if not targets:
+        return True, "zone {} 未配置可查询的 Slave transfer 地址".format(canonical_zone(zone))
+    if not shutil.which("dig"):
+        return None, "找不到 dig，跳过 Slave SOA 自动校验"
+
+    expected_zone = canonical_zone(zone)
+    deadline = time.time() + max(0, timeout)
+    last = {}
+    while True:
+        pending = []
+        for server in targets:
+            owner, serial = query_soa(server, expected_zone)
+            last[server] = (owner, serial)
+            if owner != expected_zone or serial != expected_serial:
+                pending.append(server)
+        if not pending:
+            return True, "Slave {} 的 {} serial 均已同步为 {}".format(
+                ",".join(targets), expected_zone, expected_serial
+            )
+        if time.time() >= deadline:
+            detail = ", ".join(
+                "{}={}/{}".format(server, last[server][0] or "-", last[server][1] or "-")
+                for server in pending
+            )
+            return False, "Slave SOA 尚未同步：{}，预期 {}/{}".format(
+                detail, expected_zone, expected_serial
+            )
+        time.sleep(min(interval, max(0, deadline - time.time())))
+
+
+def ensure_secondary_sync(mapping, zone, expected_serial, corefile=None):
+    """Verify Slave serials and actively refresh a Slave after missed NOTIFY.
+
+    Re-sending SIGUSR1 to the Master is not sufficient: CoreDNS can retain the
+    new serial after the first reload while having emitted no NOTIFY, so a
+    second Master reload has no old/new serial transition to announce.  A
+    secondary reload makes the secondary query the primary SOA and request
+    AXFR itself.  Restart is kept as a final fallback when reload succeeds but
+    the serial still does not advance.
+    """
+    verified, message = verify_secondaries(mapping, zone, expected_serial)
+    if verified is True:
+        print("[OK] {}".format(message))
+        return True
+    if verified is None:
+        print("[WARN] {}".format(message))
+        return None
+
+    targets = []
+    for item in mapping.get("transfers") or []:
+        server = usable_ip(item)
+        if server and server not in targets:
+            targets.append(server)
+
+    print("[WARN] {}；自动通过 SSH reload Slave CoreDNS 主动拉取".format(message))
+    refreshed = []
+    for server in targets:
+        try:
+            detail = remote_secondary_service_action(server, "reload")
+            refreshed.append(server)
+            print("[OK] Slave {} CoreDNS reload 成功{}".format(
+                server, "：{}".format(detail) if detail else ""
+            ))
+        except Exception as exc:
+            print("[WARN] {}".format(exc))
+    verified, message = verify_secondaries(
+        mapping, zone, expected_serial, timeout=10, interval=1
+    )
+    if verified is True:
+        print("[OK] {}".format(message))
+        return True
+    if verified is None:
+        print("[WARN] {}".format(message))
+        return None
+
+    # A successful reload normally causes an immediate SOA check.  If the
+    # configured service has an ineffective ExecReload, restart only the
+    # secondary; restarting the primary would again lose its serial history.
+    restart_targets = refreshed or targets
+    print("[WARN] {}；自动 restart Slave CoreDNS 后再校验一次".format(message))
+    for server in restart_targets:
+        try:
+            detail = remote_secondary_service_action(server, "restart")
+            print("[OK] Slave {} CoreDNS restart 成功{}".format(
+                server, "：{}".format(detail) if detail else ""
+            ))
+        except Exception as exc:
+            print("[WARN] {}".format(exc))
+    verified, message = verify_secondaries(
+        mapping, zone, expected_serial, timeout=20, interval=1
+    )
+    print("[{}] {}".format("OK" if verified else "WARN", message))
+    return verified
 
 
 def records_for_block(lines, block):
@@ -1278,7 +2107,7 @@ def print_address_records(mappings, source=None, name_filter=None):
                 found.append(record)
     found.sort(key=lambda item: (item["canonical_fqdn"], item["rrtype"], item["value"]))
     for record in found:
-        print("{} IN {} {}".format(record["fqdn"], record["rrtype"], record["value"]))
+        print("{} {}".format(record["fqdn"].rstrip("."), record["value"]))
     if not found:
         if name_filter:
             print("[INFO] 未找到 {} 对应的 A/AAAA 记录".format(name_filter))
@@ -1301,14 +2130,9 @@ def require_delete_confirmation(fqdn, records, bulk, assume_yes=False):
     print("[HIGH RISK] 即将删除以下记录：")
     for record in records:
         print("  {}".format(record))
-    if bulk:
-        entered = input("请输入完整域名 {} 确认删除（其他输入取消）： ".format(fqdn)).strip()
-        if canonical_name(entered) != fqdn:
-            raise EditError("确认内容不匹配，已取消删除")
-    else:
-        entered = input("确认删除以上记录？[y/N] ").strip().lower()
-        if entered not in ("y", "yes"):
-            raise EditError("未确认，已取消删除")
+    entered = input("确认删除以上记录？[y/N] ").strip().lower()
+    if entered not in ("y", "yes"):
+        raise EditError("未确认，已取消删除")
 
 
 def legacy_main(argv):
@@ -1744,24 +2568,213 @@ def raw_sibling_path(entry, path):
     return os.path.join(parent, os.path.basename(path)) if parent else os.path.basename(path)
 
 
-def add_dedicated_corefile_zone(lines, entry, zone, zone_path, existing_zone):
-    """Add one zone to the server header and one independent file directive."""
+SINGLETON_CLONE_PLUGINS = frozenset(("health", "ready", "prometheus", "reload", "pprof"))
+
+
+def server_level_directive_spans(lines, header_index, end_index):
+    """Return top-level plugin spans inside one physical server block."""
+    spans = []
+    depth = 0
+    active = None
+    for index in range(header_index, end_index):
+        text = clean_line(lines[index])
+        opens = text.count("{") if text else 0
+        closes = text.count("}") if text else 0
+        if index == header_index:
+            depth += opens - closes
+            continue
+        if depth == 1 and text and not text.startswith("}"):
+            parts = tokens_for_line(lines[index])
+            if parts:
+                active = [parts[0], index, None]
+        depth += opens - closes
+        if active is not None and depth == 1:
+            active[2] = index + 1
+            spans.append(tuple(active))
+            active = None
+    return spans
+
+
+def cloned_zone_server_block(lines, entry, zone, zone_path, keep_singletons=False):
+    """Clone one server block into a one-zone/one-file server block."""
     if entry["file_has_block"]:
-        raise EditError("file 插件使用子配置块，无法安全自动插入独立 zone 文件")
+        raise EditError("file 插件使用子配置块，无法安全克隆为独立 zone 配置块")
+    start = entry["header_index"]
+    end = entry["server_end_index"]
+    _, entries = parse_corefile_for_edit(entry["source"])
+    siblings = [item for item in entries if item["header_index"] == start]
+    if any(item.get("file_has_block") for item in siblings):
+        raise EditError("模板 server block 中存在带子配置块的 file 插件，无法安全克隆")
+
+    singleton_indexes = set()
+    if not keep_singletons:
+        for plugin, span_start, span_end in server_level_directive_spans(lines, start, end):
+            if plugin in SINGLETON_CLONE_PLUGINS:
+                singleton_indexes.update(range(span_start, span_end))
+
+    sibling_file_indexes = {item["file_index"] for item in siblings}
+    header_text = clean_line(lines[start]).split("{", 1)[0].strip()
+    original_tokens = shlex.split(header_text, comments=False, posix=True)
+    header_indent = re.match(r"^\s*", lines[start]).group(0)
+    file_indent = re.match(r"^\s*", lines[entry["file_index"]]).group(0)
     zone = canonical_zone(zone)
+    block = []
+    for index in range(start, end):
+        if index == start:
+            block.append("{}{} {{\n".format(header_indent, core_zone_token(zone, original_tokens)))
+        elif index == entry["file_index"]:
+            block.append("{}file {} {}\n".format(
+                file_indent, raw_sibling_path(entry, zone_path), zone
+            ))
+        elif index in sibling_file_indexes or index in singleton_indexes:
+            continue
+        else:
+            block.append(lines[index])
+    if not block or clean_line(block[-1]) != "}":
+        raise EditError("无法完整克隆 Corefile server block")
+    return block
+
+
+def append_server_block(lines, block, after_index=None):
+    """Insert a server block with one readable blank-line separator."""
     result = list(lines)
-    is_root = "." in entry["server_zones"]
-    if not is_root and zone not in entry["server_zones"]:
-        header_text = clean_line(lines[entry["header_index"]]).split("{", 1)[0].strip()
-        original = shlex.split(header_text, comments=False, posix=True)
-        original.append(core_zone_token(zone, original))
-        replace_core_line(result, entry["header_index"], original, True)
-    indent = re.match(r"^\s*", lines[entry["file_index"]]).group(0)
-    if not entry.get("explicit_zones"):
-        replace_core_line(result, entry["file_index"], ["file", entry["raw_file"], canonical_zone(existing_zone)], False)
-    directive = "{}file {} {}\n".format(indent, raw_sibling_path(entry, zone_path), zone)
-    result.insert(entry["file_index"] + 1, directive)
+    insert_at = len(result) if after_index is None else after_index
+    addition = list(block)
+    if insert_at > 0 and result[insert_at - 1].strip():
+        addition.insert(0, "\n")
+    if insert_at < len(result) and result[insert_at].strip():
+        addition.append("\n")
+    result[insert_at:insert_at] = addition
     return result
+
+
+def add_dedicated_corefile_zone(lines, entry, zone, zone_path, existing_zone=None):
+    """Add a new visible zone as an independent Corefile server block."""
+    block = cloned_zone_server_block(lines, entry, zone, zone_path, keep_singletons=False)
+    return append_server_block(lines, block, entry["server_end_index"])
+
+
+def split_shared_server_blocks_plan(corefile):
+    """Split safe multi-zone file server blocks into one block per zone."""
+    lines, entries = parse_corefile_for_edit(corefile)
+    by_header = {}
+    for entry in entries:
+        by_header.setdefault(entry["header_index"], []).append(entry)
+
+    replacements = []
+    migrated = []
+    for header_index, siblings in sorted(by_header.items()):
+        server_zones = list(siblings[0].get("server_zones") or [])
+        if len(server_zones) <= 1:
+            continue
+        if "." in server_zones:
+            raise EditError("根 zone server block 含多个 file 指令，无法安全自动拆分")
+        if any(item.get("file_has_block") for item in siblings):
+            raise EditError("共享 server block 中存在带子配置块的 file 插件，无法安全自动拆分")
+        if any(len(item.get("zones") or []) != 1 for item in siblings):
+            raise EditError(
+                "共享 server block 仍含一个 file 指令加载多个 zone；请先使用 dns-edit splitzone 拆分 zone 文件"
+            )
+        by_zone = {}
+        for item in siblings:
+            item_zone = canonical_zone(item["zones"][0])
+            if item_zone in by_zone:
+                raise EditError("共享 server block 中 zone {} 存在重复 file 映射".format(item_zone))
+            by_zone[item_zone] = item
+        canonical_headers = [canonical_zone(item) for item in server_zones]
+        if set(canonical_headers) != set(by_zone):
+            raise EditError(
+                "共享 server block 的 header zone 与 file 映射不一致，拒绝自动拆分：{}"
+                .format(", ".join(canonical_headers))
+            )
+
+        blocks = []
+        for position, item_zone in enumerate(canonical_headers):
+            item = by_zone[item_zone]
+            blocks.append(cloned_zone_server_block(
+                lines, item, item_zone, item["file"], keep_singletons=(position == 0)
+            ))
+            migrated.append((item_zone, item["file"]))
+        replacement = []
+        for position, block in enumerate(blocks):
+            if position:
+                replacement.append("\n")
+            replacement.extend(block)
+        replacements.append((header_index, siblings[0]["server_end_index"], replacement))
+
+    if not replacements:
+        return lines, lines, []
+    result = list(lines)
+    for start, end, replacement in reversed(replacements):
+        result[start:end] = replacement
+    return lines, result, migrated
+
+
+def validate_independent_server_blocks(corefile, lines, expected):
+    """Verify migrated zone mappings each occupy a one-zone server block."""
+    directory = os.path.dirname(os.path.abspath(corefile)) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".dns-edit-Corefile-", dir=directory, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.writelines(lines)
+        _, entries = parse_corefile_for_edit(temp_path)
+        actual = {(canonical_zone(item["zones"][0]), item["file"]): item for item in entries if len(item.get("zones") or []) == 1}
+        for zone, path in expected:
+            item = actual.get((canonical_zone(zone), os.path.abspath(path)))
+            if item is None:
+                raise EditError("拆分后未找到 zone {} 到 {} 的 file 映射".format(zone, path))
+            if item.get("server_zones") != [canonical_zone(zone)]:
+                raise EditError("拆分后 zone {} 仍未使用独立 server block".format(zone))
+    finally:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+
+
+def splitblock_main(argv):
+    parser = argparse.ArgumentParser(description="将 Master Corefile 共享 zone 配置块拆成每 zone 独立块")
+    parser.add_argument("--corefile")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--no-reload", action="store_true")
+    parser.add_argument("--no-backup", action="store_true")
+    parser.add_argument("-y", "--yes", dest="assume_yes", action="store_true", help="跳过高风险确认")
+    args = parser.parse_args(argv)
+    corefile = resolve_corefile(args.corefile)
+    if not os.path.isfile(corefile):
+        raise EditError("Corefile 不存在：{}".format(corefile))
+    old_lines, new_lines, migrated = split_shared_server_blocks_plan(corefile)
+    if not migrated:
+        print("[OK] Corefile 中没有需要拆分的共享 zone server block")
+        return 0
+    validate_independent_server_blocks(corefile, new_lines, migrated)
+    print("[HIGH RISK] 即将拆分 Corefile 中的共享 zone server block：")
+    for zone, path in migrated:
+        print("  - {} -> {}".format(zone, path))
+    print(format_diff(corefile, old_lines, new_lines).rstrip())
+    if args.dry_run:
+        print("[DRY-RUN] 未修改 Corefile，未 restart CoreDNS")
+        return 0
+    require_yes_confirmation("拆分 Corefile 共享 zone 配置块", args.assume_yes)
+    lock = lock_for(corefile)
+    try:
+        atomic_write(corefile, new_lines, backup=not args.no_backup)
+        if args.no_reload:
+            print("[OK] Corefile 已拆分，未 restart CoreDNS（--no-reload）")
+            return 0
+        try:
+            print("[OK] {}".format(reload_service(corefile_changed=True)))
+        except Exception as exc:
+            atomic_write(corefile, old_lines, backup=False)
+            try:
+                reload_service(corefile_changed=True)
+            except Exception:
+                pass
+            raise EditError("Corefile 拆分后 restart 失败，已恢复原配置：{}".format(exc))
+        print("[OK] 已将 {} 个 zone 调整为独立 Corefile server block".format(len(migrated)))
+        return 0
+    finally:
+        lock.close()
 
 
 def replace_shared_file_mapping(lines, entry, zone_paths):
@@ -1934,6 +2947,7 @@ def write_transaction(changes, backup=True):
             if new_lines is None:
                 if old_lines is None or not os.path.exists(path):
                     raise EditError("删除目标文件不存在：{}".format(path))
+                capture_history_before_write(path)
                 if backup:
                     shutil.copy2(path, path + ".bak")
                 os.unlink(path)
@@ -2238,8 +3252,8 @@ def zone_module_main(argv):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--no-reload", action="store_true")
     parser.add_argument("--no-backup", action="store_true")
-    parser.add_argument("--sync-slave", action="store_true", help="addzone 时通过 SSH 尝试同步 Slave Corefile")
-    parser.add_argument("--require-slave-sync", action="store_true", help="要求所有 Slave 同步成功，否则回滚本次 Master addzone")
+    parser.add_argument("--sync-slave", action="store_true", help="addzone/delzone 时通过 SSH 同步 Slave Corefile")
+    parser.add_argument("--require-slave-sync", action="store_true", help="要求所有 Slave 同步成功，否则回滚本次 Master 变更")
     parser.add_argument("--ssh-user", default=os.environ.get("DNS_EDIT_SSH_USER", "root"), help="Slave SSH 用户，默认 root")
     parser.add_argument("--ssh-port", type=int, default=int(os.environ.get("DNS_EDIT_SSH_PORT", "22")), help="Slave SSH 端口，默认 22")
     parser.add_argument("--ssh-timeout", type=int, default=int(os.environ.get("DNS_EDIT_SSH_TIMEOUT", "5")), help="SSH 连接超时秒数，默认 5")
@@ -2462,8 +3476,9 @@ def zone_module_main(argv):
     print("[CHECK] 已定位完整独立 $ORIGIN 块")
     print(format_diff(zone_file, zone_lines, new_zone_lines).rstrip())
     print(format_diff(corefile, core_lines, new_core_lines).rstrip())
+    slave_plans = prepare_slave_delete(args, zone, entry.get("transfers") or [])
     if args.dry_run:
-        print("[DRY-RUN] zone 文件和 Corefile 均未写入，未 restart CoreDNS")
+        print("[DRY-RUN] Master/Slave zone 文件和 Corefile 均未写入，未 restart CoreDNS")
         return 0
 
     lock_paths = sorted(set([zone_file, corefile]))
@@ -2475,17 +3490,23 @@ def zone_module_main(argv):
         ]
         write_transaction(changes, backup=not args.no_backup)
         if args.no_reload:
-            print("[OK] zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
+            try:
+                apply_slave_sync(args, slave_plans)
+            except Exception as exc:
+                rollback_transaction(changes)
+                raise EditError("Slave Corefile 删除同步失败，已恢复 Master 文件：{}".format(exc))
+            print("[OK] Master/Slave zone 文件和 Corefile 已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
             print("[OK] {}".format(reload_service(corefile_changed=True)))
+            apply_slave_sync(args, slave_plans)
         except Exception as exc:
             rollback_transaction(changes)
             try:
                 reload_service(corefile_changed=True)
             except Exception:
                 pass
-            raise EditError("CoreDNS restart 失败，已恢复 zone 文件和 Corefile：{}".format(exc))
+            raise EditError("删除 zone 失败，已恢复 Master zone 文件和 Corefile：{}".format(exc))
         return 0
     finally:
         for handle in reversed(locks):
@@ -2656,7 +3677,7 @@ def source_modern_main(args, ctx, fqdn, rrtype, ip_value):
             print("[OK] source 和运行文件已更新，未 restart CoreDNS（--no-reload）")
             return 0
         try:
-            print("[OK] {}".format(reload_service()))
+            print("[OK] {}".format(reload_service(corefile=args.corefile)))
             by_zone = {canonical_zone(item["zones"][0]): item for item in mappings}
             target = next(item for item in runtime_plan if item["zone"] == block_zone)
             verify_mapping = dict(by_zone[block_zone])
@@ -2666,10 +3687,13 @@ def source_modern_main(args, ctx, fqdn, rrtype, ip_value):
             print("[{}] {}".format("OK" if verified else "WARN", message))
             if not verified:
                 raise EditError("单源模式修改后运行态 SOA 校验失败")
+            ensure_secondary_sync(
+                verify_mapping, block_zone, new, corefile=args.corefile
+            )
         except Exception as exc:
             rollback_transaction(changes)
             try:
-                reload_service()
+                reload_service(corefile=args.corefile)
             except Exception:
                 pass
             raise EditError("CoreDNS reload/校验失败，已恢复 source 和运行文件：{}".format(exc))
@@ -2981,13 +4005,12 @@ def modern_main(argv):
         if args.no_reload:
             print("[OK] 文件已更新，未 restart CoreDNS（--no-reload）")
             return 0
-        print("[OK] {}".format(reload_service()))
+        print("[OK] {}".format(reload_service(corefile=args.corefile)))
         verified, verify_message = verify_local(mapping, block_zone, new)
         print("[{}] {}".format("OK" if verified else "WARN", verify_message))
-        if mapping.get("transfers"):
-            targets = [item for item in mapping["transfers"] if item not in ("*", "*")]
-            if targets:
-                print("[INFO] transfer targets: {}；请检查这些节点的 serial 是否为 {}".format(", ".join(targets), new))
+        ensure_secondary_sync(
+            mapping, block_zone, new, corefile=args.corefile
+        )
         return 0
     finally:
         if lock is not None:
@@ -2999,12 +4022,19 @@ def main(argv):
         raise EditError(
             "用法：dns-edit list [zone-or-fqdn]；dns-edit add <FQDN> <IP>；"
             "dns-edit setcorefile [PATH]；dns-edit setlog [PATH]；"
-            "dns-edit addzone <zone-dir> <zone>；dns-edit enabledirect <zone-dir>"
+            "dns-edit history [序号]；dns-edit rollback [1-100]；dns-edit addzone <zone-dir> <zone>；"
+            "dns-edit splitblock；dns-edit enabledirect <zone-dir>"
         )
     if argv[0] == "setcorefile":
         return setcorefile_main(argv[1:])
     if argv[0] == "setlog":
         return setlog_main(argv[1:])
+    if argv[0] == "history":
+        return history_main(argv[1:])
+    if argv[0] == "rollback":
+        return rollback_main(argv[1:])
+    if argv[0] == "splitblock":
+        return splitblock_main(argv[1:])
     if argv[0] in ("add", "del", "list"):
         return modern_main(argv)
     if argv[0] == "enablesource":
@@ -3022,13 +4052,20 @@ if __name__ == "__main__":
         audit_event = audit_event_for_argv(command_argv)
         if audit_event is not None:
             audit_preflight()
+        begin_history_transaction(command_argv)
         result = main(command_argv)
+        if result == 0:
+            commit_history_transaction()
+        else:
+            discard_history_transaction()
         if result == 0 and audit_event is not None:
             append_audit_event(audit_event)
         sys.exit(result)
     except EditError as exc:
+        discard_history_transaction()
         eprint(str(exc))
         sys.exit(2)
     except KeyboardInterrupt:
+        discard_history_transaction()
         eprint("操作已取消")
         sys.exit(130)

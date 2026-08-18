@@ -5,6 +5,7 @@ import json
 import os
 import pty
 import pathlib
+import re
 import subprocess
 import tempfile
 import textwrap
@@ -42,10 +43,29 @@ class DnsEditTest(unittest.TestCase):
         path.write_text(content)
         return path
 
+    def install_fake_sudo(self, bindir):
+        """Install a sudo shim that enforces -n and then runs the command."""
+        sudo = bindir / "sudo"
+        sudo.write_text(textwrap.dedent(
+            """\
+            #!/bin/sh
+            if [ -n "$FAKE_SUDO_LOG" ]; then
+                printf '%s\\n' "$*" >> "$FAKE_SUDO_LOG"
+            fi
+            [ "$1" = "-n" ] || exit 97
+            shift
+            exec "$@"
+            """
+        ))
+        sudo.chmod(0o755)
+        return sudo
+
     def command_env(self, env=None):
         command_env = os.environ.copy() if env is None else env.copy()
         command_env.setdefault("DNS_EDIT_AUDIT_LOG", str(self.root / "dns-edit-audit.log"))
         command_env.setdefault("DNS_EDIT_CONFIG", str(self.root / "dns-edit.conf"))
+        command_env.setdefault("DNS_EDIT_HISTORY_DIR", str(self.root / ".dns-edit-history"))
+        command_env.setdefault("DNS_EDIT_RELOAD_SETTLE_SECONDS", "0")
         return command_env
 
     def run_cmd(self, *args, ok=True, env=None, input_data=None):
@@ -119,6 +139,10 @@ class DnsEditTest(unittest.TestCase):
                 if os.environ.get("FAKE_SSH_FAIL_READ") == "1":
                     sys.stderr.write("simulated ssh read failure\\n")
                     sys.exit(20)
+                unexpected = sys.stdin.read()
+                if os.environ.get("FAKE_SSH_REJECT_READ_STDIN") == "1" and unexpected:
+                    sys.stderr.write("read-only ssh consumed caller stdin\\n")
+                    sys.exit(23)
                 with open(remote) as handle:
                     sys.stdout.write(handle.read())
                 sys.exit(0)
@@ -319,6 +343,169 @@ class DnsEditTest(unittest.TestCase):
             self.assertTrue(event["operator"])
             self.assertTrue(event["host"])
 
+    def test_rollback_default_restores_latest_edit_and_writes_audit(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        self.run_cmd(
+            "add", "one.example.test", "192.0.2.61",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.run_cmd(
+            "add", "two.example.test", "192.0.2.62",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        serial_before = int(re.search(r"\b(\d{10})\b", zfile.read_text()).group(1))
+
+        proc = self.run_cmd(
+            "rollback", "--corefile", core, "--no-reload", "--yes",
+        )
+        self.assertIn("已回退最近 1 次编辑", proc.stdout)
+        restored = zfile.read_text()
+        self.assertIn("one.example.test.\tIN\tA\t192.0.2.61", restored)
+        self.assertNotIn("two.example.test.", restored)
+        self.assertGreater(int(re.search(r"\b(\d{10})\b", restored).group(1)), serial_before)
+        entries = sorted((self.root / ".dns-edit-history").glob("entry-*.json"))
+        self.assertEqual(1, len(entries))
+        events = [json.loads(line) for line in (self.root / "dns-edit-audit.log").read_text().splitlines()]
+        self.assertEqual(["ADD_RECORD", "ADD_RECORD", "ROLLBACK"], [item["action"] for item in events])
+        self.assertEqual(1, events[-1]["steps"])
+
+    def test_history_lists_newest_first_and_shows_selected_detail(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        self.run_cmd(
+            "add", "one.example.test", "192.0.2.61",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        self.run_cmd(
+            "add", "two.example.test", "192.0.2.62",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+
+        listing = self.run_cmd("history", "--corefile", core)
+        self.assertIn("历史数量：2/100", listing.stdout)
+        lines = [line for line in listing.stdout.splitlines() if re.match(r"\s*\d+\.", line)]
+        self.assertEqual(2, len(lines))
+        self.assertIn("添加记录 two.example.test A 192.0.2.62", lines[0])
+        self.assertIn("添加记录 one.example.test A 192.0.2.61", lines[1])
+
+        detail = self.run_cmd("history", "2", "--corefile", core)
+        self.assertIn("历史序号：2", detail.stdout)
+        self.assertIn("操作内容：添加记录 one.example.test A 192.0.2.61", detail.stdout)
+        self.assertIn("完整命令：dns-edit add one.example.test 192.0.2.61", detail.stdout)
+        self.assertIn("涉及文件：", detail.stdout)
+        self.assertIn(str(zfile), detail.stdout)
+
+        missing = self.run_cmd("history", "3", "--corefile", core, ok=False)
+        self.assertIn("当前仅有 2 次历史操作", missing.stderr)
+
+    def test_history_keeps_one_hundred_edits_and_rollback_one_hundred(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        for index in range(1, 102):
+            self.run_cmd(
+                "add", "item{}.example.test".format(index), "192.0.2.{}".format(70 + index),
+                "--corefile", core, "--no-reload", "--no-backup",
+            )
+        serial_before = int(re.search(r"\b(\d{10})\b", zfile.read_text()).group(1))
+
+        entries = sorted((self.root / ".dns-edit-history").glob("entry-*.json"))
+        self.assertEqual(100, len(entries))
+        self.run_cmd(
+            "rollback", "100", "--corefile", core, "--no-reload", "--yes",
+        )
+        restored = zfile.read_text()
+        self.assertIn("item1.example.test.\tIN\tA\t192.0.2.71", restored)
+        for index in range(2, 102):
+            self.assertNotIn("item{}.example.test.".format(index), restored)
+        self.assertGreater(int(re.search(r"\b(\d{10})\b", restored).group(1)), serial_before)
+        self.assertEqual([], sorted((self.root / ".dns-edit-history").glob("entry-*.json")))
+
+    def test_rollback_requires_y_confirmation(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        self.run_cmd(
+            "add", "undo.example.test", "192.0.2.88",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        edited = zfile.read_text()
+        _, output = self.run_tty_cmd(
+            "rollback", "--corefile", core, "--no-reload",
+            input_data="n\n", ok=False,
+        )
+        self.assertIn("未确认", output)
+        self.assertEqual(edited, zfile.read_text())
+        self.run_tty_cmd(
+            "rollback", "--corefile", core, "--no-reload",
+            input_data="y\n",
+        )
+        restored = zfile.read_text()
+        self.assertNotIn("undo.example.test.", restored)
+        self.assertGreater(
+            int(re.search(r"\b(\d{10})\b", restored).group(1)),
+            int(re.search(r"\b(\d{10})\b", edited).group(1)),
+        )
+
+    def test_rollback_addzone_removes_created_file_and_corefile_block(self):
+        template = self.write("zones/db.example.test", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(template))
+        original_core = core.read_text()
+        self.run_cmd(
+            "addzone", template.parent, "new.example.test", "--corefile", core,
+            "--primary-ip", "192.0.2.10", "--no-reload", "--no-backup",
+        )
+        created = template.parent / "db.new.example.test"
+        self.assertTrue(created.exists())
+        self.assertIn("new.example.test", core.read_text())
+
+        self.run_cmd(
+            "rollback", "--corefile", core, "--no-reload", "--yes",
+        )
+        self.assertFalse(created.exists())
+        self.assertEqual(original_core, core.read_text())
+
+    def test_record_only_rollback_reloads_coredns(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
+        self.run_cmd(
+            "add", "undo.example.test", "192.0.2.89",
+            "--corefile", core, "--no-reload", "--no-backup",
+        )
+        bindir = self.root / "rollback-bin"
+        bindir.mkdir()
+        action_log = self.root / "rollback-systemctl.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        self.run_cmd("rollback", "--corefile", core, "--yes", env=env)
+        self.assertEqual(["reload coredns"], action_log.read_text().splitlines())
+
+    def test_structural_rollback_restarts_coredns(self):
+        template = self.write("zones/db.example.test", zone("example.test", 2026081701))
+        core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(template))
+        self.run_cmd(
+            "addzone", template.parent, "new.example.test", "--corefile", core,
+            "--primary-ip", "192.0.2.10", "--no-reload", "--no-backup",
+        )
+        bindir = self.root / "structural-rollback-bin"
+        bindir.mkdir()
+        action_log = self.root / "structural-rollback-systemctl.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        self.run_cmd("rollback", "--corefile", core, "--yes", env=env)
+        self.assertEqual(["restart coredns"], action_log.read_text().splitlines())
+
     def test_list_only_shows_address_records_and_exact_fqdn(self):
         zfile = self.write(
             "zones/example.zone",
@@ -330,8 +517,8 @@ class DnsEditTest(unittest.TestCase):
         core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
 
         listing = self.run_cmd("list", "--corefile", core)
-        self.assertIn("WebCase.example.test. IN A 192.0.2.40", listing.stdout)
-        self.assertIn("web6.example.test. IN AAAA 2001:db8::40", listing.stdout)
+        self.assertIn("WebCase.example.test 192.0.2.40", listing.stdout)
+        self.assertIn("web6.example.test 2001:db8::40", listing.stdout)
         self.assertNotIn("SOA", listing.stdout)
         self.assertNotIn(" IN NS ", listing.stdout)
         self.assertNotIn("serial:", listing.stdout)
@@ -339,11 +526,11 @@ class DnsEditTest(unittest.TestCase):
         self.assertNotIn(" IN MX ", listing.stdout)
 
         exact = self.run_cmd("list", "webcase.example.test", "--corefile", core)
-        self.assertEqual("WebCase.example.test. IN A 192.0.2.40\n", exact.stdout)
+        self.assertEqual("WebCase.example.test 192.0.2.40\n", exact.stdout)
 
         whole_zone = self.run_cmd("list", "example.test", "--corefile", core)
-        self.assertIn("WebCase.example.test. IN A 192.0.2.40", whole_zone.stdout)
-        self.assertIn("web6.example.test. IN AAAA 2001:db8::40", whole_zone.stdout)
+        self.assertIn("WebCase.example.test 192.0.2.40", whole_zone.stdout)
+        self.assertIn("web6.example.test 2001:db8::40", whole_zone.stdout)
 
     def test_list_supports_at_soa_file_without_origin(self):
         zfile = self.write(
@@ -355,7 +542,7 @@ class DnsEditTest(unittest.TestCase):
         )
         core = self.write("Corefile", "example.test:53 {{\n file {}\n}}\n".format(zfile))
         proc = self.run_cmd("list", "--corefile", core)
-        self.assertEqual("MixedCase.example.test. IN A 192.0.2.50\n", proc.stdout)
+        self.assertEqual("MixedCase.example.test 192.0.2.50\n", proc.stdout)
 
     def test_longest_suffix_selects_more_specific_zone_file(self):
         base = self.write("zones/base.zone", zone("example.test", 2026072301))
@@ -434,7 +621,7 @@ class DnsEditTest(unittest.TestCase):
         self.assertNotIn("api IN A 192.0.2.40", text)
         self.assertIn("2026072311", text)
 
-    def test_bulk_delete_requires_exact_fqdn_confirmation(self):
+    def test_bulk_delete_uses_yes_confirmation(self):
         zfile = self.write(
             "zones/example.zone",
             zone("example.test", 2026072310, "api IN A 192.0.2.40\napi IN AAAA 2001:db8::40"),
@@ -444,15 +631,15 @@ class DnsEditTest(unittest.TestCase):
         _, output = self.run_tty_cmd(
             "del", "api.example.test",
             "--corefile", core, "--no-reload", "--no-backup",
-            input_data="api.other.test\n", ok=False,
+            input_data="n\n", ok=False,
         )
-        self.assertIn("确认内容不匹配", output)
+        self.assertIn("未确认", output)
         self.assertEqual(original, zfile.read_text())
 
         self.run_tty_cmd(
             "del", "api.example.test",
             "--corefile", core, "--no-reload", "--no-backup",
-            input_data="api.example.test\n",
+            input_data="y\n",
         )
         text = zfile.read_text()
         self.assertNotIn("api IN A", text)
@@ -485,7 +672,7 @@ class DnsEditTest(unittest.TestCase):
             "(zonefile) {{\n file {}\n}}\nimport parts/*.conf\n".format(zfile),
         )
         proc = self.run_cmd("list", "--corefile", core)
-        self.assertIn("ns1.imported.test. IN A 192.0.2.10", proc.stdout)
+        self.assertIn("ns1.imported.test 192.0.2.10", proc.stdout)
         self.assertNotIn(str(zfile), proc.stdout)
 
     def test_addzone_creates_dedicated_file_and_updates_corefile(self):
@@ -507,8 +694,10 @@ class DnsEditTest(unittest.TestCase):
         self.assertRegex(ztext, r"\d{8}01 ; serial")
         self.assertIn("ns1 IN  A    10.200.101.200", ztext)
         self.assertIn("ns2 IN  A    10.200.101.201", ztext)
-        self.assertIn("csindex:53 sse.csindex:53 {", ctext)
-        self.assertIn("file {} csindex.".format(zfile), ctext)
+        self.assertIn("csindex:53 {", ctext)
+        self.assertIn("sse.csindex:53 {", ctext)
+        self.assertNotIn("csindex:53 sse.csindex:53 {", ctext)
+        self.assertIn("file {}".format(zfile), ctext)
         self.assertIn("file {} sse.csindex.".format(newfile), ctext)
         self.assertIn("zone=sse.csindex.", proc.stdout)
 
@@ -528,7 +717,9 @@ class DnsEditTest(unittest.TestCase):
         self.assertTrue(child.exists())
         self.assertIn("$ORIGIN sse.example.test.", child.read_text())
         self.assertIn("file {} sse.example.test.".format(child), core.read_text())
-        self.assertIn("example.test:53 sse.example.test:53 {", core.read_text())
+        self.assertIn("example.test:53 {", core.read_text())
+        self.assertIn("sse.example.test:53 {", core.read_text())
+        self.assertNotIn("example.test:53 sse.example.test:53 {", core.read_text())
 
         self.run_cmd(
             "add", "api.sse.example.test", "192.0.2.77", "--corefile", core,
@@ -547,6 +738,79 @@ class DnsEditTest(unittest.TestCase):
         self.assertFalse((zone_dir / "db.sse.example.test").exists())
         self.assertNotIn("sse.example.test", core.read_text())
 
+    def test_addzone_clones_zone_plugins_but_not_process_singletons(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n"
+            " errors\n log\n health\n ready\n prometheus :9153\n"
+            " bind 10.200.101.200\n cache 30\n reload\n"
+            " file {} example.test\n"
+            " transfer {{\n  to 10.200.101.201\n }}\n"
+            "}}\n".format(base),
+        )
+        self.run_cmd(
+            "addzone", zone_dir, "new.example.test", "--corefile", core,
+            "--no-reload", "--no-backup",
+        )
+        text = core.read_text()
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*health\s*$", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*ready\s*$", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*prometheus\s", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*reload\s*$", text)))
+        self.assertEqual(2, len(re.findall(r"(?m)^\s*errors\s*$", text)))
+        self.assertEqual(2, len(re.findall(r"(?m)^\s*bind\s+10\.200\.101\.200\s*$", text)))
+        self.assertEqual(2, len(re.findall(r"(?m)^\s*transfer\s*\{", text)))
+
+    def test_splitblock_migrates_shared_header_to_independent_blocks(self):
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        child = self.write("zones/db.sse.example.test", zone("sse.example.test", 2026072902))
+        core = self.write(
+            "Corefile",
+            "example.test:53 sse.example.test:53 {{\n"
+            " errors\n log\n health\n ready\n prometheus :9153\n"
+            " bind 10.200.101.200\n cache 30\n reload\n"
+            " file {} example.test.\n"
+            " file {} sse.example.test.\n"
+            " transfer {{\n  to 10.200.101.201\n }}\n"
+            "}}\n".format(base, child),
+        )
+        original = core.read_text()
+        dry = self.run_cmd("splitblock", "--corefile", core, "--dry-run")
+        self.assertIn("[HIGH RISK]", dry.stdout)
+        self.assertEqual(original, core.read_text())
+
+        self.run_cmd(
+            "splitblock", "--corefile", core, "--yes", "--no-reload", "--no-backup",
+        )
+        text = core.read_text()
+        self.assertIn("example.test:53 {", text)
+        self.assertIn("sse.example.test:53 {", text)
+        self.assertNotIn("example.test:53 sse.example.test:53 {", text)
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*health\s*$", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*ready\s*$", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*prometheus\s", text)))
+        self.assertEqual(1, len(re.findall(r"(?m)^\s*reload\s*$", text)))
+        self.assertEqual(2, len(re.findall(r"(?m)^\s*file\s+", text)))
+
+        no_op = self.run_cmd(
+            "splitblock", "--corefile", core, "--yes", "--no-reload", "--no-backup",
+        )
+        self.assertIn("没有需要拆分", no_op.stdout)
+
+    def test_splitblock_rejects_one_file_loading_multiple_zones(self):
+        shared = self.write("zones/records.db", zone("example.test", 2026072901))
+        core = self.write(
+            "Corefile",
+            "example.test:53 sse.example.test:53 {{\n file {}\n}}\n".format(shared),
+        )
+        proc = self.run_cmd(
+            "splitblock", "--corefile", core, "--yes", "--no-reload", ok=False,
+        )
+        self.assertIn("splitzone", proc.stderr)
+
     def test_addzone_sync_slave_dry_run_only_reads_remote(self):
         zone_dir = self.root / "zones"
         zone_dir.mkdir()
@@ -558,9 +822,11 @@ class DnsEditTest(unittest.TestCase):
         remote = self.write("slave/Corefile", ".:53 {\n forward . 1.1.1.1\n}\n")
         old_remote = remote.read_text()
         env, log = self.fake_ssh_env(remote)
+        env["FAKE_SSH_REJECT_READ_STDIN"] = "1"
         proc = self.run_cmd(
             "addzone", zone_dir, "ssh.example.test", "--corefile", core,
             "--sync-slave", "--dry-run", env=env,
+            input_data="caller-stdin-must-not-be-consumed\n",
         )
         self.assertIn("Slave 10.200.101.201", proc.stdout)
         self.assertIn("secondary zone ssh.example.test.", proc.stdout)
@@ -587,6 +853,33 @@ class DnsEditTest(unittest.TestCase):
         self.assertEqual(1, remote_text.count("ssh.example.test:53"))
         self.assertIn("bind 10.200.101.201", remote_text)
         self.assertIn("transfer from 10.200.101.200", remote_text)
+        self.assertIn("write restart=false", log.read_text().lower())
+
+    def test_delzone_sync_slave_removes_independent_secondary_block(self):
+        zone_dir = self.root / "zones"
+        zone_dir.mkdir()
+        base = self.write("zones/db.example.test", zone("example.test", 2026072901))
+        child = self.write("zones/db.old.example.test", zone("old.example.test", 2026072902))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n bind 10.200.101.200\n file {} example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n"
+            "old.example.test:53 {{\n bind 10.200.101.200\n file {} old.example.test\n transfer {{\n  to 10.200.101.201\n }}\n}}\n".format(base, child),
+        )
+        remote = self.write(
+            "slave/Corefile",
+            "example.test:53 {\n secondary {\n  transfer from 10.200.101.200\n }\n}\n\n"
+            "old.example.test:53 {\n secondary {\n  transfer from 10.200.101.200\n }\n}\n",
+        )
+        env, log = self.fake_ssh_env(remote)
+        self.run_cmd(
+            "delzone", zone_dir, "old.example.test", "--corefile", core,
+            "--sync-slave", "--require-slave-sync", "--yes",
+            "--no-reload", "--no-backup", env=env,
+        )
+        self.assertFalse(child.exists())
+        self.assertNotIn("old.example.test", core.read_text())
+        self.assertNotIn("old.example.test", remote.read_text())
+        self.assertIn("example.test:53", remote.read_text())
         self.assertIn("write restart=false", log.read_text().lower())
 
     def test_addzone_sync_slave_existing_zone_is_not_duplicated(self):
@@ -801,7 +1094,7 @@ class DnsEditTest(unittest.TestCase):
         newfile = zfile.with_name("records.sse.csindex.db")
         ctext = core.read_text()
         self.assertIn(".:53 {", ctext)
-        self.assertNotIn("sse.csindex:53", ctext)
+        self.assertIn("sse.csindex:53", ctext)
         self.assertIn("file {} csindex".format(zfile), ctext)
         self.assertIn("file {} sse.csindex.".format(newfile), ctext)
 
@@ -970,6 +1263,7 @@ class DnsEditTest(unittest.TestCase):
             "#!/bin/sh\nprintf '%s\n' \"$*\" > {}\nexit 0\n".format(action_log)
         )
         systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
         dig = bindir / "dig"
         dig.write_text(textwrap.dedent(
             """\
@@ -1000,6 +1294,7 @@ class DnsEditTest(unittest.TestCase):
         systemctl = bindir / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 1\n")
         systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
         pidof = bindir / "pidof"
         pidof.write_text("#!/bin/sh\nexit 1\n")
         pidof.chmod(0o755)
@@ -1013,7 +1308,7 @@ class DnsEditTest(unittest.TestCase):
         self.assertEqual(old_source, source.read_text())
         self.assertEqual(old_runtime, runtime.read_text())
 
-    def test_record_add_and_delete_restart_coredns_for_axfr(self):
+    def test_record_add_and_delete_reload_coredns_for_axfr(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
         core = self.write("Corefile", "example.test:53 {{\n bind test-only\n file {}\n}}\n".format(zfile))
         bindir = self.root / "restart-bin"
@@ -1024,15 +1319,144 @@ class DnsEditTest(unittest.TestCase):
             "#!/bin/sh\nprintf '%s\n' \"$*\" >> {}\nexit 0\n".format(action_log)
         )
         systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
         env = os.environ.copy()
         env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        sudo_log = self.root / "sudo-action.log"
+        env["FAKE_SUDO_LOG"] = str(sudo_log)
 
         self.run_cmd("add", "api.example.test", "192.0.2.241", "--corefile", core, env=env)
         self.run_cmd(
             "del", "api.example.test", "192.0.2.241", "--corefile", core,
             "--yes", env=env,
         )
-        self.assertEqual(["restart coredns", "restart coredns"], action_log.read_text().splitlines())
+        self.assertEqual(["reload coredns", "reload coredns"], action_log.read_text().splitlines())
+        if os.geteuid() == 0:
+            self.assertFalse(sudo_log.exists())
+        else:
+            expected = "-n {} reload coredns".format(systemctl)
+            self.assertEqual([expected, expected], sudo_log.read_text().splitlines())
+
+    def test_record_edit_refreshes_slave_when_notify_is_missed(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n"
+            " bind 127.0.0.1\n"
+            " file {} example.test.\n"
+            " transfer {{\n  to 10.0.0.2\n }}\n"
+            "}}\n".format(zfile),
+        )
+        bindir = self.root / "secondary-refresh-bin"
+        bindir.mkdir()
+        action_log = self.root / "secondary-refresh-systemctl.log"
+        ssh_log = self.root / "secondary-refresh-ssh.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
+        ssh = bindir / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_SSH_LOG\"\ncat >/dev/null\nexit 0\n"
+        )
+        ssh.chmod(0o755)
+        dig = bindir / "dig"
+        dig.write_text(textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os
+            import re
+            import sys
+            server = sys.argv[1]
+            zone_name = sys.argv[2]
+            text = open(os.environ["FAKE_ZONE_FILE"]).read()
+            serial = int(re.search(r"\\b(\\d{10})\\b", text).group(1))
+            refreshed = os.path.exists(os.environ["FAKE_SSH_LOG"])
+            if server == "@10.0.0.2" and not refreshed:
+                serial -= 1
+            print("{} 300 IN SOA ns1. hostmaster. {} 3600 1800 604800 300".format(zone_name, serial))
+            """
+        ))
+        dig.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["FAKE_ZONE_FILE"] = str(zfile)
+        env["FAKE_SSH_LOG"] = str(ssh_log)
+
+        proc = self.run_cmd(
+            "add", "retry.example.test", "192.0.2.242", "--corefile", core,
+            env=env,
+        )
+        self.assertIn("自动通过 SSH reload Slave CoreDNS 主动拉取", proc.stdout)
+        self.assertIn("Slave 10.0.0.2 CoreDNS reload 成功", proc.stdout)
+        self.assertIn("serial 均已同步", proc.stdout)
+        self.assertEqual(["reload coredns"], action_log.read_text().splitlines())
+        self.assertIn("root@10.0.0.2 sh -s -- reload coredns", ssh_log.read_text())
+
+    def test_record_edit_restarts_slave_when_slave_reload_does_not_sync(self):
+        zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
+        core = self.write(
+            "Corefile",
+            "example.test:53 {{\n"
+            " bind 127.0.0.1\n"
+            " file {} example.test.\n"
+            " transfer {{\n  to 10.0.0.2\n }}\n"
+            "}}\n".format(zfile),
+        )
+        bindir = self.root / "secondary-restart-bin"
+        bindir.mkdir()
+        action_log = self.root / "secondary-restart-systemctl.log"
+        ssh_log = self.root / "secondary-restart-ssh.log"
+        systemctl = bindir / "systemctl"
+        systemctl.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nexit 0\n".format(action_log)
+        )
+        systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
+        ssh = bindir / "ssh"
+        ssh.write_text(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_SSH_LOG\"\ncat >/dev/null\nexit 0\n"
+        )
+        ssh.chmod(0o755)
+        dig = bindir / "dig"
+        dig.write_text(textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os
+            import re
+            import sys
+            server = sys.argv[1]
+            zone_name = sys.argv[2]
+            text = open(os.environ["FAKE_ZONE_FILE"]).read()
+            serial = int(re.search(r"\\b(\\d{10})\\b", text).group(1))
+            actions = 0
+            if os.path.exists(os.environ["FAKE_SSH_LOG"]):
+                actions = len(open(os.environ["FAKE_SSH_LOG"]).read().splitlines())
+            if server == "@10.0.0.2" and actions < 2:
+                serial -= 1
+            print("{} 300 IN SOA ns1. hostmaster. {} 3600 1800 604800 300".format(zone_name, serial))
+            """
+        ))
+        dig.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+        env["FAKE_ZONE_FILE"] = str(zfile)
+        env["FAKE_SSH_LOG"] = str(ssh_log)
+
+        proc = self.run_cmd(
+            "add", "restart.example.test", "192.0.2.243", "--corefile", core,
+            env=env,
+        )
+        self.assertIn("自动 restart Slave CoreDNS 后再校验一次", proc.stdout)
+        self.assertIn("Slave 10.0.0.2 CoreDNS restart 成功", proc.stdout)
+        self.assertIn("serial 均已同步", proc.stdout)
+        self.assertEqual(["reload coredns"], action_log.read_text().splitlines())
+        ssh_actions = ssh_log.read_text().splitlines()
+        self.assertEqual(2, len(ssh_actions))
+        self.assertIn("root@10.0.0.2 sh -s -- reload coredns", ssh_actions[0])
+        self.assertIn("root@10.0.0.2 sh -s -- restart coredns", ssh_actions[1])
 
     def test_legacy_interface_is_retained(self):
         zfile = self.write("zones/example.zone", zone("example.test", 2026072320))
@@ -1041,6 +1465,7 @@ class DnsEditTest(unittest.TestCase):
         systemctl = bindir / "systemctl"
         systemctl.write_text("#!/bin/sh\nexit 0\n")
         systemctl.chmod(0o755)
+        self.install_fake_sudo(bindir)
         env = os.environ.copy()
         env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
         self.run_cmd(zfile, "add", "legacy IN A 192.0.2.88", env=env)

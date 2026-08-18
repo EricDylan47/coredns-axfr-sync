@@ -38,11 +38,11 @@ Master 使用 `file` + `transfer`，Slave 使用独立 `secondary` server block�
     └── db.other.lab
 ```
 
-每个文件拥有自己的 `$ORIGIN`、SOA 和 serial。`dns-edit addzone` 会创建文件并自动把对应 `file` 指令加入 Master Corefile。默认仍不改 Slave；如果 Master 与 Slave 可通过 SSH 互通，可显式使用 `--sync-slave` 自动尝试追加 Slave `secondary` block。AXFR/IXFR 的 zone 数据传输仍完全走 DNS 协议，不依赖 SSH。
+每个文件拥有自己的 `$ORIGIN`、SOA 和 serial。`dns-edit addzone` 会创建文件并自动把对应 `file` 指令加入 Master Corefile。默认仍不改 Slave；如果 Master 与 Slave 可通过 SSH 互通，可在 `addzone`/`delzone` 中显式使用 `--sync-slave`，自动增加或删除 Slave 的 `secondary` block。SSH 只用于配置和触发服务动作，zone 数据仍完全通过 AXFR/IXFR 传输。
 
 ## `dns-edit` 快速使用
 
-`dns-edit` 是 Python 3 单文件脚本，安装在 Master。默认 Corefile 为 `/etc/coredns/Corefile`，可通过 `dns-edit setcorefile PATH` 持久修改；默认审计日志为 `/var/log/dns-edit-audit.log`，可通过 `dns-edit setlog PATH` 持久修改。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入、restart CoreDNS，并把成功的增删操作写入审计日志。
+`dns-edit` 是 Python 3 单文件脚本，安装在 Master。默认 Corefile 为 `/etc/coredns/Corefile`，可通过 `dns-edit setcorefile PATH` 持久修改；默认审计日志为 `/var/log/dns-edit-audit.log`，可通过 `dns-edit setlog PATH` 持久修改。普通记录操作只需要完整 FQDN 和 IP，脚本会读取 Corefile 中的 zone 映射并按最长后缀匹配目标文件，自动递增 serial、校验、写入并 reload Master CoreDNS。随后脚本会自动检查 Slave SOA；如果漏收 NOTIFY，会通过 SSH reload Slave，仍未同步时再 restart Slave。
 
 ```bash
 # 安装到 Master
@@ -69,9 +69,17 @@ dns-edit setlog
 dns-edit add newApp.example.lab 10.200.101.100
 dns-edit add api.sse.example.lab 192.0.2.20 --dry-run
 
-# 删除是高危操作，先 dry-run；正式执行需要终端确认
+# 删除是高危操作，先 dry-run；正式执行在终端输入 y 确认
 dns-edit del newapp.example.lab 10.200.101.100 --dry-run
 ssh -t root@10.200.101.200 dns-edit del newapp.example.lab 10.200.101.100
+
+# 查看可回滚历史；序号 1 表示最近一次，指定序号可查看详情
+dns-edit history
+dns-edit history 3
+
+# 恢复最近一次编辑；也可指定 2-100，表示连续撤销最近 N 次编辑
+dns-edit rollback
+dns-edit rollback 3
 
 # 在 zone 目录中创建可见独立文件，并自动修改 Master Corefile
 dns-edit addzone /etc/coredns/zones sse.example.lab --dry-run
@@ -86,6 +94,9 @@ dns-edit addzone /etc/coredns/zones new.example.lab --template-zone example.lab
 
 # 删除完整 zone 模块：高危确认；--yes 仅供审批后的自动化任务
 ssh -t root@10.200.101.200 dns-edit delzone /etc/coredns/zones sse.example.lab
+
+# SSH 互通时，同时删除 Slave secondary block
+dns-edit delzone /etc/coredns/zones sse.example.lab --sync-slave --yes
 ```
 
 ### `dns-edit list` 输出内容
@@ -93,8 +104,8 @@ ssh -t root@10.200.101.200 dns-edit delzone /etc/coredns/zones sse.example.lab
 默认输出只包含配置文件中的 A/AAAA 记录：
 
 ```text
-api.sse.example.lab. IN A 192.0.2.20
-v6.example.lab. IN AAAA 2001:db8::100
+api.sse.example.lab 192.0.2.20
+v6.example.lab 2001:db8::100
 ```
 
 - `dns-edit list`：列出全部已加载 zone 的 A/AAAA；
@@ -103,6 +114,26 @@ v6.example.lab. IN AAAA 2001:db8::100
 - `dns-edit list --details`：排障时显示 Corefile、文件、SOA、serial、bind、transfer 和全部逻辑记录。
 
 `list` 不会主动查询 Master/Slave，也不会报告 AXFR 当前是否已完成。主从实时状态仍使用 `dig` 和 `journalctl -u coredns` 检查。
+
+### 历史版本、`history` 与 `rollback`
+
+每次成功执行 `add`、`del`、`addzone`、`delzone` 等本地编辑前，脚本会保存被修改文件的旧状态。默认历史目录为 Corefile 同目录下的 `.dns-edit-history`，只保留最近 **100 次**编辑：
+
+```bash
+# 按时间倒序列出历史，序号 1 表示最近一次
+dns-edit history
+# 查看第 3 条历史的时间、操作内容、完整命令和涉及文件
+dns-edit history 3
+
+# 恢复到最近一次修改之前
+dns-edit rollback
+# 连续撤销最近 3 次修改
+dns-edit rollback 3
+# 自动化场景跳过 y/N 确认
+dns-edit rollback 2 --yes
+```
+
+`rollback` 的参数范围为 `1-100`，恢复成功后会将被撤销的历史记录从历史栈中移除。历史只保存在 Master，不备份或直接恢复 Slave zone 数据。普通记录回滚会把 serial 提升到高于回滚前及可查询 Slave serial，reload Master 后由 Slave 自动 AXFR；如果漏收 NOTIFY，脚本会自动 reload/restart Slave。涉及 Corefile 拓扑的结构型回滚仍会 restart Master。历史目录必须对运行用户可写；如需临时指定其他目录，可设置 `DNS_EDIT_HISTORY_DIR`。不要依赖 `rollback` 撤销此前通过 `--sync-slave` 写入的 Slave Corefile。
 
 ### 默认 Corefile 和审计日志
 
@@ -164,12 +195,24 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 
 ## 主从注意事项
 
-- `add`/`del` 会修改 Master 上目标 zone 文件并 restart Master CoreDNS；
-- `addzone`/`delzone` 会同时修改 Master Corefile，因此也会 restart Master CoreDNS；`delzone` 会删除独立 zone 文件并默认保留 `.bak`；
+- `add`/`del` 和普通记录型 `rollback` 会修改 Master zone 文件并 reload Master CoreDNS，以保留旧/new serial 比较状态并触发 NOTIFY；
+- 普通记录变更后会自动检查 transfer 目标的 SOA serial；Slave 未同步时自动通过 SSH reload Slave，仍未同步时再 restart Slave；
+- `addzone`/`delzone`、`splitzone`、`enabledirect` 和结构型 `rollback` 会修改 Corefile 拓扑，因此 restart Master CoreDNS；`delzone` 会删除独立 zone 文件并默认保留 `.bak`；
 - 删除后重建同名 zone 时，`addzone` 会使用 `.bak` 和可查询的 transfer 目标 SOA 计算 serial 下限，避免 Slave 因 serial 倒退保留旧数据；
-- `del`、`delzone` 默认需要交互确认，自动化必须显式使用 `--yes` 并经过审批；
-- Slave 不会因 AXFR 自动创建或删除新的 `secondary` server block；`addzone` 默认仍需人工同步，但可用 `--sync-slave` 通过 SSH 自动尝试追加并 restart Slave；`delzone` 删除 Slave 模块仍需人工处理；
-- 每个 zone 必须保持独立 serial，主从验证应同时检查 SOA owner、serial 和记录查询结果；`--sync-slave` 只负责配置模块，不替代 AXFR/IXFR。
+- `del`/`delzone`/`rollback` 默认都只需输入 `y` 确认；自动化必须显式使用 `--yes` 并经过审批；
+- Slave 不会因 AXFR 自动创建或删除 `secondary` server block；`addzone`/`delzone` 默认需人工同步，也可使用 `--sync-slave` 自动同步配置，使用 `--require-slave-sync` 时远端失败会恢复本次 Master 变更；
+- `--sync-slave` 只负责 Slave Corefile 结构和服务动作，不传输 zone 文件，也不替代 AXFR/IXFR。
+
+### 普通用户 reload/restart 权限
+
+`dns-edit` 由 root 执行时会直接运行 `systemctl`；由普通用户执行时会自动使用 `sudo -n`，只调用 sudoers 中已经配置的免密命令，不会等待输入密码。普通记录使用 reload，Corefile 结构变化使用 restart，因此两项都要按 `command -v systemctl` 的实际路径放行：
+
+```sudoers
+dnsops ALL=(root) NOPASSWD: /usr/bin/systemctl reload coredns
+dnsops ALL=(root) NOPASSWD: /usr/bin/systemctl restart coredns
+```
+
+Master 操作用户和 SSH 登录 Slave 的用户都应具备相应权限。Slave SSH 用户不是 root 时，也需允许 `reload coredns` 与 `restart coredns`；若服务名通过 `--slave-service` 或 `DNS_EDIT_SLAVE_SERVICE` 修改，还需允许对应服务名。
 
 ## 自动化测试
 
@@ -179,4 +222,4 @@ dns-edit /etc/coredns/db.example.lab add "newapp IN A 10.200.101.100"
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
 ```
 
-当前自动化测试共 **42 项**，覆盖普通记录增删、域名显示大小写保留与大小写不敏感匹配、持久 Corefile 配置、JSON 审计日志、精简/详细 `list`、最长 zone 后缀匹配、`addzone`/`delzone`、`enabledirect` 迁移、`dns-edit list`、旧 source/runtime 兼容、高危操作确认、事务回滚，以及 Slave SSH 同步的 dry-run、best-effort 和 strict 回滚路径。
+当前自动化测试共 **59 项**，覆盖普通记录增删、域名显示大小写保留与大小写不敏感匹配、持久 Corefile 配置、JSON 审计日志、精简/详细 `list`、最长 zone 后缀匹配、`addzone`/`delzone`、最近一百次历史版本、`history` 查看与 `rollback`、`enabledirect` 迁移、旧 source/runtime 兼容、高危操作确认、事务回滚，以及 Slave serial 自动检查、漏 NOTIFY 后 SSH reload、restart fallback、SSH stdin 隔离和 `delzone` Slave 配置同步。
